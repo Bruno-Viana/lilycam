@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lily cam · try the looks</title>
+<link rel="icon" href="bubble.png">
+<style>
+  :root { --bg: #1b1a22; --ink: #e9e6f5; --muted: #a29fb8; --key: #2a2833; --keyb: #46435a; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 1280px; margin: 0 auto; padding: 24px 16px 40px; }
+  header { display: flex; align-items: center; gap: 14px; margin: 0 0 18px; }
+  header img { width: 52px; height: 52px; }
+  header h1 { font-weight: 300; font-size: 26px; margin: 0; }
+  header span { color: var(--muted); }
+  /* drawn handheld: the screen hole is x 390 y 131, 1020 x 578 in a 1800 x 860 viewBox */
+  .vita { position: relative; aspect-ratio: 1800 / 860; filter: drop-shadow(0 18px 30px rgba(0, 0, 0, .6)); }
+  .vita svg.shell { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  canvas { position: absolute; left: 21.667%; top: 15.233%; width: 56.667%; height: 67.209%; display: block; cursor: pointer; touch-action: none; background: #000; }
+  .vita.drop canvas { outline: 3px solid #9c95e0; }
+  .shell .hw { cursor: pointer; outline: none; transform-box: fill-box; transform-origin: center; transition: transform .07s, filter .15s; }
+  .shell .hw:hover { filter: brightness(1.35) drop-shadow(0 0 5px rgba(156, 149, 224, .45)); }
+  .shell .hw:focus-visible { filter: drop-shadow(0 0 6px rgba(156, 149, 224, .9)); }
+  .shell .hw:active, .shell .hw.down { transform: scale(.93); }
+  .keys { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; justify-content: center; }
+  button, label.btn { background: var(--key); color: var(--ink); border: 1px solid var(--keyb); border-radius: 8px; padding: 8px 12px; font: inherit; cursor: pointer; }
+  button:hover, label.btn:hover { border-color: #7d77b8; }
+  label.btn input { display: none; }
+  .accent { border-color: #7d77b8; }
+  p { color: var(--muted); text-align: center; margin: 14px auto 0; max-width: 860px; }
+  kbd { background: var(--key); border: 1px solid var(--keyb); border-radius: 4px; padding: 0 5px; font-size: 12px; }
+  a { color: #c4bff0; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="bubble.png" alt="">
+    <div><h1>lily cam</h1><span>an ethereal 2000s camera for PS Vita · <a href="https://github.com/Bruno-Viana/lilycam">source &amp; download</a></span></div>
+  </header>
+  <div class="vita" id="vita">
+  <svg class="shell" viewBox="0 0 1800 860" role="group" aria-label="handheld">
+    <defs>
+      <linearGradient id="gRim" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#77757f"/><stop offset=".12" stop-color="#4b4a52"/><stop offset=".7" stop-color="#2a2930"/><stop offset="1" stop-color="#3b3a42"/>
+      </linearGradient>
+      <linearGradient id="gFace" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#26252c"/><stop offset=".45" stop-color="#17161b"/><stop offset="1" stop-color="#101014"/>
+      </linearGradient>
+      <linearGradient id="gGloss" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#fff" stop-opacity=".10"/><stop offset=".45" stop-color="#fff" stop-opacity=".03"/><stop offset=".46" stop-color="#fff" stop-opacity="0"/>
+      </linearGradient>
+      <linearGradient id="gShoulder" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#55545c"/><stop offset="1" stop-color="#2a2930"/>
+      </linearGradient>
+      <radialGradient id="gKey" cx=".45" cy=".3" r=".85">
+        <stop offset="0" stop-color="#3c3b44"/><stop offset=".75" stop-color="#25242b"/><stop offset="1" stop-color="#1b1a20"/>
+      </radialGradient>
+      <radialGradient id="gWell" cx=".5" cy=".42" r=".6">
+        <stop offset=".78" stop-color="#121115"/><stop offset="1" stop-color="#25242b"/>
+      </radialGradient>
+      <radialGradient id="gStick" cx=".46" cy=".36" r=".75">
+        <stop offset="0" stop-color="#4a4952"/><stop offset=".7" stop-color="#2b2a31"/><stop offset="1" stop-color="#1c1b21"/>
+      </radialGradient>
+      <radialGradient id="gLens" cx=".35" cy=".35" r=".7">
+        <stop offset="0" stop-color="#5c6b9a"/><stop offset=".45" stop-color="#1b1f33"/><stop offset="1" stop-color="#050509"/>
+      </radialGradient>
+      <mask id="screenHole">
+        <rect width="1800" height="860" fill="#fff"/>
+        <rect x="390" y="131" width="1020" height="578" fill="#000"/>
+      </mask>
+    </defs>
+
+    <g mask="url(#screenHole)">
+      <!-- shoulder buttons -->
+      <rect x="190" y="40" width="290" height="76" rx="34" fill="url(#gShoulder)"/>
+      <rect x="1320" y="40" width="290" height="76" rx="34" fill="url(#gShoulder)"/>
+      <!-- metal edge band, then the glossy black front -->
+      <rect x="10" y="30" width="1780" height="800" rx="340" ry="400" fill="url(#gRim)"/>
+      <rect x="18" y="36" width="1764" height="786" rx="334" ry="393" fill="url(#gFace)"/>
+      <rect x="20" y="38" width="1760" height="782" rx="332" ry="391" fill="none" stroke="#fff" stroke-opacity=".07" stroke-width="2"/>
+      <!-- the glass sheet over the middle -->
+      <rect x="338" y="66" width="1124" height="728" rx="40" fill="#0d0d11" stroke="#2c2b33" stroke-width="2"/>
+      <rect x="384" y="125" width="1032" height="590" rx="6" fill="#030304" stroke="#24232a" stroke-width="2"/>
+      <!-- front camera -->
+      <circle cx="1432" cy="96" r="13" fill="#1e1d24"/>
+      <circle cx="1432" cy="96" r="8" fill="url(#gLens)"/>
+      <!-- wordmark -->
+      <text x="900" y="762" text-anchor="middle" font-family="Segoe UI Light, Segoe UI, system-ui, sans-serif" font-size="26" letter-spacing="10" fill="#6c6879">lily cam</text>
+      <!-- glass reflection -->
+      <rect x="18" y="36" width="1764" height="786" rx="334" ry="393" fill="url(#gGloss)"/>
+    </g>
+
+    <!-- d-pad: four separate keys in a round recess -->
+    <circle cx="205" cy="282" r="108" fill="url(#gWell)"/>
+    <g class="hw" data-k="UP" role="button" tabindex="0" aria-label="d-pad up">
+      <path d="M182 186 h46 a8 8 0 0 1 8 8 v50 l-31 26 l-31 -26 v-50 a8 8 0 0 1 8 -8 z" fill="url(#gKey)" stroke="#45444d" stroke-width="2" stroke-linejoin="round"/>
+      <path d="M205 204 l-9 13 h18 z" fill="#8c889b"/></g>
+    <g class="hw" data-k="DOWN" role="button" tabindex="0" aria-label="d-pad down"><g transform="rotate(180 205 282)">
+      <path d="M182 186 h46 a8 8 0 0 1 8 8 v50 l-31 26 l-31 -26 v-50 a8 8 0 0 1 8 -8 z" fill="url(#gKey)" stroke="#45444d" stroke-width="2" stroke-linejoin="round"/>
+      <path d="M205 204 l-9 13 h18 z" fill="#8c889b"/></g></g>
+    <g class="hw" data-k="LEFT" role="button" tabindex="0" aria-label="d-pad left"><g transform="rotate(-90 205 282)">
+      <path d="M182 186 h46 a8 8 0 0 1 8 8 v50 l-31 26 l-31 -26 v-50 a8 8 0 0 1 8 -8 z" fill="url(#gKey)" stroke="#45444d" stroke-width="2" stroke-linejoin="round"/>
+      <path d="M205 204 l-9 13 h18 z" fill="#8c889b"/></g></g>
+    <g class="hw" data-k="RIGHT" role="button" tabindex="0" aria-label="d-pad right"><g transform="rotate(90 205 282)">
+      <path d="M182 186 h46 a8 8 0 0 1 8 8 v50 l-31 26 l-31 -26 v-50 a8 8 0 0 1 8 -8 z" fill="url(#gKey)" stroke="#45444d" stroke-width="2" stroke-linejoin="round"/>
+      <path d="M205 204 l-9 13 h18 z" fill="#8c889b"/></g></g>
+
+    <!-- face buttons -->
+    <circle cx="1595" cy="282" r="108" fill="url(#gWell)"/>
+    <g fill="none" stroke="#9a96aa" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <g class="hw" data-k="TRI" role="button" tabindex="0" aria-label="triangle">
+        <circle cx="1595" cy="212" r="32" fill="url(#gKey)" stroke="#45444d" stroke-width="2"/>
+        <path d="M1595 199 l13 22 h-26 z"/></g>
+      <g class="hw" data-k="CIR" role="button" tabindex="0" aria-label="circle">
+        <circle cx="1665" cy="282" r="32" fill="url(#gKey)" stroke="#45444d" stroke-width="2"/>
+        <circle cx="1665" cy="282" r="12"/></g>
+      <g class="hw" data-k="R" role="button" tabindex="0" aria-label="cross">
+        <circle cx="1595" cy="352" r="32" fill="url(#gKey)" stroke="#45444d" stroke-width="2"/>
+        <path d="M1585 342 l20 20 M1605 342 l-20 20"/></g>
+      <g class="hw" data-k="SQ" role="button" tabindex="0" aria-label="square">
+        <circle cx="1525" cy="282" r="32" fill="url(#gKey)" stroke="#45444d" stroke-width="2"/>
+        <rect x="1515" y="272" width="20" height="20" rx="1.5"/></g>
+    </g>
+
+    <!-- sticks, tucked beside the bottom corners of the screen -->
+    <g>
+      <circle cx="292" cy="508" r="64" fill="url(#gWell)"/>
+      <circle cx="292" cy="506" r="46" fill="url(#gStick)" stroke="#46454e" stroke-width="2"/>
+      <circle cx="292" cy="506" r="28" fill="none" stroke="#1a191f" stroke-width="3"/>
+      <circle cx="1508" cy="508" r="64" fill="url(#gWell)"/>
+      <circle cx="1508" cy="506" r="46" fill="url(#gStick)" stroke="#46454e" stroke-width="2"/>
+      <circle cx="1508" cy="506" r="28" fill="none" stroke="#1a191f" stroke-width="3"/>
+    </g>
+
+    <!-- speakers -->
+    <g fill="#050506" stroke="#2e2d35" stroke-width="1">
+      <circle cx="70" cy="505" r="4.5"/><circle cx="86" cy="505" r="4.5"/><circle cx="102" cy="505" r="4.5"/>
+      <circle cx="70" cy="521" r="4.5"/><circle cx="86" cy="521" r="4.5"/><circle cx="102" cy="521" r="4.5"/>
+      <circle cx="1698" cy="505" r="4.5"/><circle cx="1714" cy="505" r="4.5"/><circle cx="1730" cy="505" r="4.5"/>
+      <circle cx="1698" cy="521" r="4.5"/><circle cx="1714" cy="521" r="4.5"/><circle cx="1730" cy="521" r="4.5"/>
+    </g>
+
+    <!-- home button with a little lily -->
+    <circle cx="210" cy="688" r="27" fill="url(#gKey)" stroke="#45444d" stroke-width="2"/>
+    <g fill="#8c889b" transform="translate(210 690)">
+      <ellipse cx="0" cy="-6" rx="4" ry="9"/>
+      <ellipse cx="0" cy="-6" rx="4" ry="9" transform="rotate(-55 0 3)"/>
+      <ellipse cx="0" cy="-6" rx="4" ry="9" transform="rotate(55 0 3)"/>
+    </g>
+
+    <!-- select / start -->
+    <g class="hw" data-k="SEL" role="button" tabindex="0" aria-label="select">
+      <rect x="1500" y="676" width="62" height="26" rx="13" fill="url(#gKey)" stroke="#45444d" stroke-width="2"/>
+    </g>
+    <rect x="1584" y="676" width="62" height="26" rx="13" fill="url(#gKey)" stroke="#45444d" stroke-width="2"/>
+    <g font-family="Segoe UI, system-ui, sans-serif" font-size="14" letter-spacing="2" fill="#6c6879" text-anchor="middle">
+      <text x="1531" y="728">SELECT</text><text x="1615" y="728">START</text>
+    </g>
+  </svg>
+    <canvas id="scr" width="960" height="544"></canvas>
+  </div>
+  <div class="keys">
+    <label class="btn accent">📷 use your own photo<input type="file" id="file" accept="image/*"></label>
+    <button data-k="SAMPLE">sample photo</button>
+    <button data-k="LEFT">← look</button>
+    <button data-k="RIGHT">→ look</button>
+    <button data-k="UP">↑ brighter</button>
+    <button data-k="DOWN">↓ darker</button>
+    <button data-k="TRI">△ · gallery</button>
+    <button data-k="SQ">□ · grid</button>
+    <button data-k="CIR">○ · flip</button>
+    <button data-k="SEL">select · hide UI</button>
+    <button data-k="R">R / ✕ · shutter</button>
+    <button data-k="SAVE">⤓ download photo</button>
+  </div>
+  <p>The looks here run the same filter code as the Vita app, pixel for pixel, on a 640×360 frame like the Vita camera's.
+     Pick a photo of your own (or drop one on the screen) to see how each look grades it. Nothing is uploaded: it all runs in your browser.</p>
+  <p>Touch the picture and drag up or down for exposure, swipe sideways to change look, tap a thumbnail, or use the round buttons on the right. The D-pad, face buttons and SELECT on the handheld work too.
+     Keys: <kbd>←</kbd><kbd>→</kbd> look · <kbd>↑</kbd><kbd>↓</kbd> exposure · <kbd>1</kbd> △ gallery · <kbd>2</kbd> □ grid · <kbd>3</kbd> ○ flip ·
+     <kbd>E</kbd>/<kbd>X</kbd> shutter · <kbd>Tab</kbd> hide UI</p>
+</main>
+<script src="filter.js"></script>
+<script>
+"use strict";
+const LF = window.LilyFilter;
+LF.filter_init();
+const LOOKS = LF.LOOKS.map(l => [l.name, l.jp]);
+const W = 960, H = 544, FW = LF.FW, FH = LF.FH, FEED_Y = 2, FEED_S = 1.5;
+const FONT = '"Segoe UI", "Yu Gothic UI", "Hiragino Sans", "Meiryo", sans-serif';
+const PGF_PX = 20;
+
+/* layout from src/main.c */
+const TILE_W = 88, TILE_H = 50, GAP = 8, TILES = LOOKS.length + 1, ROW_X = 40, ROW_Y = 452;
+const SHUT_X = 884, SHUT_Y = 482, SHUT_R = 32, SIDE_X = 896, SIDE_R = 24;
+const SIDE = [{ id: "gallery", y: 150 }, { id: "flip", y: 212 }, { id: "grid", y: 274 }, { id: "night", y: 336 }];
+const EV_STEPS = [-20, -17, -15, -13, -10, -7, -5, -3, 0, 3, 5, 7, 10, 13, 15, 17, 20];
+const EV_PX = 40;
+const NIGHT_EV = 7; /* night mode is the camera's longer exposure; approximated as +0.7 EV */
+
+/* ---------- frame pipeline: source photo -> 640x360 -> exposure -> look ---------- */
+const srcCv = document.createElement("canvas"); srcCv.width = FW; srcCv.height = FH;
+const srcCx = srcCv.getContext("2d", { willReadFrequently: true });
+const outCv = document.createElement("canvas"); outCv.width = FW; outCv.height = FH;
+const outCx = outCv.getContext("2d");
+const outImg = outCx.createImageData(FW, FH);
+const thCv = document.createElement("canvas"); thCv.width = TILE_W; thCv.height = TILE_H * TILES;
+const thCx = thCv.getContext("2d");
+let photo = null, raw = null, work = new Uint8ClampedArray(FW * FH * 4), dirty = true, curLook = -1;
+const lutCache = {};
+
+function loadPhoto(src) {
+  const im = new Image();
+  im.onload = () => { photo = im; grabFrame(); };
+  im.src = src;
+}
+/* centre-crop the photo to 16:9, like the camera's 640x360 mode */
+function grabFrame() {
+  if (!photo) return;
+  const iw = photo.naturalWidth, ih = photo.naturalHeight, s = Math.max(FW / iw, FH / ih);
+  const w = iw * s, h = ih * s;
+  srcCx.save();
+  srcCx.clearRect(0, 0, FW, FH);
+  if (st.front) { srcCx.translate(FW, 0); srcCx.scale(-1, 1); }
+  srcCx.imageSmoothingQuality = "high";
+  srcCx.drawImage(photo, (FW - w) / 2, (FH - h) / 2, w, h);
+  srcCx.restore();
+  raw = srcCx.getImageData(0, 0, FW, FH).data;
+  dirty = true;
+}
+function evLut(v) { return lutCache[v] || (lutCache[v] = LF.ev_lut(v)); }
+function exposeFrame() {
+  const v = st.ev + (st.night ? NIGHT_EV : 0);
+  if (v === 0) { work.set(raw); return; }
+  const l = evLut(v);
+  for (let i = 0; i < work.length; i += 4) { work[i] = l[raw[i]]; work[i + 1] = l[raw[i + 1]]; work[i + 2] = l[raw[i + 2]]; work[i + 3] = 255; }
+}
+function buildThumbs() {
+  const img = thCx.createImageData(TILE_W, TILE_H), all = thCx.createImageData(TILE_W, TILE_H * TILES);
+  for (let i = 0; i < TILES; i++) {
+    LF.filter_thumb(i - 1, work, FW, FH, img.data, TILE_W, TILE_H);
+    all.data.set(img.data, i * TILE_W * TILE_H * 4);
+  }
+  thCx.putImageData(all, 0, 0);
+}
+/* runs every frame on the Vita too: grain and bloom are re-made per frame */
+function processFrame() {
+  if (!raw) return;
+  if (dirty) { exposeFrame(); buildThumbs(); dirty = false; }
+  if (st.sel > 0) {
+    if (curLook !== st.sel - 1) { LF.filter_set_look(st.sel - 1); curLook = st.sel - 1; }
+    LF.filter_prepare(work);
+    LF.filter_rows(work, outImg.data, 0, FH);
+  } else outImg.data.set(work);
+  outCx.putImageData(outImg, 0, 0);
+}
+
+/* ---------- drawing (mirrors the vita2d UI) ---------- */
+const cv = document.getElementById("scr"), cx = cv.getContext("2d");
+const st = { sel: 1, grid: 0, ui: true, front: false, night: false, ev: 0, flash: 0, toast: 0, msg: "", press: 0,
+             ring: null, ringT: 0, gallery: false, gal: 0 };
+const shots = [];
+const lift = new Array(TILES).fill(0);
+
+function rgba(r, g, b, a) { return `rgba(${r},${g},${b},${a / 255})`; }
+function txt(x, y, sc, a, s, align) {
+  cx.font = `${Math.round(PGF_PX * sc)}px ${FONT}`;
+  cx.textAlign = align || "left"; cx.textBaseline = "alphabetic";
+  const r = sc >= 1 ? 2 : 1.5;
+  cx.fillStyle = rgba(26, 18, 60, a * .38);
+  for (const [ox, oy] of [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, 1], [-1, 1], [1, -1]]) cx.fillText(s, x + ox * r, y + oy * r);
+  cx.fillStyle = rgba(18, 12, 44, a * .55); cx.fillText(s, x + 1.5, y + 2.5);
+  cx.fillStyle = rgba(255, 255, 255, a); cx.fillText(s, x, y);
+}
+function rect(x, y, w, h, c) { cx.fillStyle = c; cx.fillRect(x, y, w, h); }
+function fade(y0, y1, a0, a1) {
+  const g = cx.createLinearGradient(0, y0, 0, y1);
+  g.addColorStop(0, rgba(12, 10, 24, a0)); g.addColorStop(1, rgba(12, 10, 24, a1));
+  cx.fillStyle = g; cx.fillRect(0, Math.min(y0, y1), W, Math.abs(y1 - y0));
+}
+function tileX(i) { return ROW_X + i * (TILE_W + GAP); }
+function evText(ev) { return (ev > 0 ? "+" : ev < 0 ? "-" : "") + (Math.abs(ev) / 10).toFixed(1); }
+function stroke(w, a) { cx.lineWidth = w; cx.strokeStyle = rgba(255, 255, 255, a); }
+
+function icon(cx, id, x, y, on) {
+  const ink = on ? rgba(84, 74, 150, 255) : rgba(255, 255, 255, 240);
+  cx.strokeStyle = ink; cx.fillStyle = ink; cx.lineWidth = 2;
+  if (id === "gallery") {
+    cx.fillRect(x - 7, y - 11, 17, 2); cx.fillRect(x + 8, y - 11, 2, 14);
+    cx.strokeRect(x - 10, y - 5, 16, 12);
+    cx.beginPath(); cx.moveTo(x - 10, y + 7); cx.lineTo(x - 5, y + 1); cx.lineTo(x - 1, y + 5); cx.lineTo(x + 2, y + 2); cx.lineTo(x + 6, y + 7); cx.stroke();
+    cx.beginPath(); cx.arc(x + 2, y - 2, 2, 0, Math.PI * 2); cx.fill();
+  } else if (id === "flip") {
+    cx.beginPath(); cx.arc(x, y, 10, 3.61, 6.13); cx.stroke();
+    cx.beginPath(); cx.moveTo(x + 10, y - 11); cx.lineTo(x + 10, y - 4); cx.lineTo(x + 4, y - 6); cx.stroke();
+    cx.beginPath(); cx.arc(x, y, 10, .47, 2.98); cx.stroke();
+    cx.beginPath(); cx.moveTo(x - 10, y + 11); cx.lineTo(x - 10, y + 4); cx.lineTo(x - 4, y + 6); cx.stroke();
+    cx.beginPath(); cx.arc(x, y, 3, 0, Math.PI * 2); cx.fill();
+  } else if (id === "grid") {
+    cx.lineWidth = 1.5; cx.strokeRect(x - 10, y - 10, 20, 20);
+    for (const k of [-3.3, 3.3]) {
+      cx.beginPath(); cx.moveTo(x + k, y - 10); cx.lineTo(x + k, y + 10); cx.stroke();
+      cx.beginPath(); cx.moveTo(x - 10, y + k); cx.lineTo(x + 10, y + k); cx.stroke();
+    }
+  } else if (id === "night") {
+    cx.beginPath(); cx.arc(x, y, 10, 0, Math.PI * 2); cx.fill();
+    cx.globalCompositeOperation = "destination-out";
+    cx.beginPath(); cx.arc(x + 5, y - 4, 9, 0, Math.PI * 2); cx.fill();
+    cx.globalCompositeOperation = "source-over";
+  }
+}
+function sideButton(b) {
+  const on = (b.id === "grid" && st.grid > 0) || (b.id === "night" && st.night);
+  cx.save();
+  cx.beginPath(); cx.arc(SIDE_X, b.y, SIDE_R, 0, Math.PI * 2);
+  cx.fillStyle = on ? rgba(255, 255, 255, 235) : rgba(30, 22, 70, 120); cx.fill();
+  stroke(1.5, on ? 255 : 200); cx.stroke();
+  /* icons are drawn on their own layer so the crescent cut-out only cuts the icon */
+  const lc = iconLayer.getContext("2d"); lc.clearRect(0, 0, 60, 60);
+  icon(lc, b.id, 30, 30, on);
+  cx.drawImage(iconLayer, SIDE_X - 30, b.y - 30);
+  cx.restore();
+  if (b.id === "grid" && st.grid) txt(SIDE_X - SIDE_R - 8, b.y + 5, .55, 230, st.grid === 1 ? "3×3" : "4×4", "right");
+}
+const iconLayer = document.createElement("canvas"); iconLayer.width = iconLayer.height = 60;
+function sun(x, y, r) {
+  cx.fillStyle = rgba(255, 236, 170, 255); cx.strokeStyle = rgba(255, 236, 170, 255); cx.lineWidth = 2;
+  cx.beginPath(); cx.arc(x, y, r, 0, Math.PI * 2); cx.fill();
+  for (let i = 0; i < 8; i++) {
+    const a = i * Math.PI / 4;
+    cx.beginPath(); cx.moveTo(x + Math.cos(a) * (r + 3), y + Math.sin(a) * (r + 3)); cx.lineTo(x + Math.cos(a) * (r + 7), y + Math.sin(a) * (r + 7)); cx.stroke();
+  }
+}
+function exposureRing() {
+  if (!st.ring || st.ringT <= 0) return;
+  const a = Math.min(255, st.ringT * 8), { x, y } = st.ring;
+  cx.globalAlpha = a / 255;
+  cx.beginPath(); cx.arc(x, y, 36, 0, Math.PI * 2); stroke(1.5, 230); cx.stroke();
+  const sx = x + 64 > 830 ? x - 64 : x + 64, half = 2 * EV_PX;
+  rect(sx - 1, y - half, 2, half * 2, rgba(255, 255, 255, 170));
+  rect(sx - 5, y, 10, 1.5, rgba(255, 255, 255, 220));
+  const ky = y - (st.ev / 10) * EV_PX;
+  sun(sx, ky, 7);
+  txt(sx + (sx > x ? 20 : -20), ky + 6, .66, 255, evText(st.ev), sx > x ? "left" : "right");
+  cx.globalAlpha = 1;
+  if (!drag || drag.mode !== "ev") st.ringT--;
+}
+function clock(now) {
+  const hh = String(now.getHours()).padStart(2, "0"), mm = String(now.getMinutes()).padStart(2, "0");
+  txt(894, 48, 1.4, 255, `${hh}:${mm}`, "right");
+  const bw = rgba(255, 255, 255, 230);
+  rect(904, 30, 30, 1, bw); rect(904, 43, 30, 1, bw); rect(904, 30, 1, 14, bw); rect(933, 30, 1, 14, bw);
+  rect(934, 34, 3, 6, bw); rect(907, 33, 24 * .8, 8, bw);
+}
+
+function drawGallery() {
+  rect(0, 0, W, H, "#000");
+  if (shots.length) {
+    const im = shots[st.gal].img;
+    if (im.complete) cx.drawImage(im, 0, 0, W, H);
+  } else txt(W / 2, H / 2, .9, 220, "no photos yet  ·  まだありません", "center");
+  fade(0, 96, 70, 0); fade(H, 440, 80, 0);
+  txt(26, 30, .62, 215, "lily cam  ·  りりい・かめら");
+  txt(26, 68, 1.2, 255, "gallery");
+  if (shots.length) {
+    txt(934, 48, .8, 235, `${st.gal + 1} / ${shots.length}`, "right");
+    txt(26, H - 24, .66, 225, `${shots[st.gal].look}  ·  ←/→ browse  ·  △/○ back`);
+  } else txt(26, H - 24, .66, 225, "△/○ back");
+}
+
+let lastProc = 0;
+function draw(t) {
+  if (t - lastProc > 30) { processFrame(); lastProc = t; }
+  if (st.gallery) { drawGallery(); requestAnimationFrame(draw); return; }
+  const now = new Date();
+  rect(0, 0, W, H, "#000");
+  if (raw) cx.drawImage(outCv, 0, FEED_Y, FW * FEED_S, FH * FEED_S);
+  else txt(W / 2, H / 2, .9, 200, "loading…", "center");
+
+  if (st.grid) {
+    const n = st.grid === 1 ? 3 : 4, fw = FW * FEED_S, fh = FH * FEED_S;
+    for (let i = 1; i < n; i++) {
+      const x = Math.round(fw * i / n), y = Math.round(FEED_Y + fh * i / n);
+      rect(x + 1, FEED_Y, 1, fh, rgba(40, 30, 90, 70)); rect(x, FEED_Y, 1, fh, rgba(255, 255, 255, 150));
+      rect(0, y + 1, fw, 1, rgba(40, 30, 90, 70)); rect(0, y, fw, 1, rgba(255, 255, 255, 150));
+    }
+  }
+
+  if (st.ui) {
+    fade(0, 96, 70, 0);
+    fade(H, 410, 80, 0);
+    const on = st.sel > 0, L = on ? LOOKS[st.sel - 1] : null;
+    txt(26, 30, .62, 215, "lily cam  ·  りりい・かめら");
+    txt(26, 68, 1.45, 255, on ? L[0] : "no filter");
+    if (on) { cx.font = `${Math.round(PGF_PX * 1.45)}px ${FONT}`; const w = cx.measureText(L[0]).width; txt(26 + w + 12, 68, .95, 235, L[1]); }
+    clock(now);
+    const parts = [st.front ? "front" : "back"];
+    if (st.ev) parts.push(`EV ${evText(st.ev)}`);
+    if (st.night) parts.push("night");
+    parts.push(`${shots.length} saved`);
+    txt(934, 72, .66, 225, parts.join("  ·  "), "right");
+
+    SIDE.forEach(sideButton);
+
+    for (let i = 0; i < TILES; i++) {
+      lift[i] += ((i === st.sel ? 1 : 0) - lift[i]) * .25;
+      const x = tileX(i), y = ROW_Y - lift[i] * 8, sel = i === st.sel;
+      rect(x - 1, y - 1, TILE_W + 2, TILE_H + 2, rgba(40, 30, 90, 90));
+      cx.globalAlpha = sel ? 1 : 200 / 255;
+      if (raw) cx.drawImage(thCv, 0, i * TILE_H, TILE_W, TILE_H, x, y, TILE_W, TILE_H);
+      cx.globalAlpha = 1;
+      const b = sel ? rgba(255, 255, 255, 255) : rgba(255, 255, 255, 110), th = sel ? 2 : 1;
+      rect(x - th, y - th, TILE_W + 2 * th, th, b); rect(x - th, y + TILE_H, TILE_W + 2 * th, th, b);
+      rect(x - th, y, th, TILE_H, b); rect(x + TILE_W, y, th, TILE_H, b);
+      txt(x + TILE_W / 2, ROW_Y + TILE_H + 24, sel ? .74 : .66, sel ? 255 : 210, i === 0 ? "off" : LOOKS[i - 1][0], "center");
+    }
+
+    const pr = st.press > 0 ? .9 : 1;
+    cx.beginPath(); cx.arc(SHUT_X, SHUT_Y, SHUT_R, 0, Math.PI * 2); stroke(3, 240); cx.stroke();
+    cx.beginPath(); cx.arc(SHUT_X, SHUT_Y, (SHUT_R - 7) * pr, 0, Math.PI * 2); cx.fillStyle = rgba(255, 255, 255, 215); cx.fill();
+    txt(SHUT_X, SHUT_Y + SHUT_R + 26, .62, 210, "R · ✕", "center");
+    if (st.press > 0) st.press--;
+  }
+  exposureRing();
+
+  if (st.flash > 0) rect(0, 0, W, H, rgba(255, 255, 255, st.flash * 255));
+  if (st.toast > 0) {
+    const a = st.toast > 30 ? 255 : st.toast * 255 / 30;
+    rect(W / 2 - 150, H / 2 - 24, 300, 46, rgba(255, 255, 255, a * 56 / 255));
+    txt(W / 2, H / 2 + 6, .8, a, st.msg, "center");
+    st.toast--;
+  }
+  if (st.flash > 0) st.flash = Math.max(0, st.flash - .06);
+  requestAnimationFrame(draw);
+}
+
+/* ---------- controls ---------- */
+function select(i) { st.sel = (i + TILES) % TILES; }
+/* the Vita saves the filtered frame upscaled to 960x544 */
+function shoot() {
+  if (!raw) return;
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  const g = c.getContext("2d"); g.imageSmoothingQuality = "high"; g.drawImage(outCv, 0, 0, W, H);
+  const url = c.toDataURL("image/jpeg", .92), img = new Image(); img.src = url;
+  shots.unshift({ url, img, look: st.sel ? LOOKS[st.sel - 1][0] : "no filter" });
+  st.flash = .9; st.toast = 90; st.press = 8; st.msg = "saved to photos  ·  保存しました";
+}
+function download() {
+  if (!shots.length) shoot();
+  const s = shots[st.gallery ? st.gal : 0]; if (!s) return;
+  const a = document.createElement("a"); a.href = s.url; a.download = `lilycam_${s.look.replace(/\s/g, "")}.jpg`; a.click();
+}
+function snapEv(v) { return EV_STEPS.reduce((b, s) => Math.abs(s - v) < Math.abs(b - v) ? s : b, 0); }
+function setEv(v) { if (v !== st.ev) { st.ev = v; dirty = true; } }
+function stepEv(d) {
+  const i = EV_STEPS.indexOf(st.ev);
+  setEv(EV_STEPS[Math.max(0, Math.min(EV_STEPS.length - 1, i + d))]);
+  if (!st.ring) st.ring = { x: 480, y: 220 };
+  st.ringT = 150;
+}
+function press(k) {
+  if (k === "SAMPLE") { loadPhoto("sample.png"); return; }
+  if (k === "SAVE") { download(); return; }
+  if (st.gallery) {
+    if (k === "RIGHT" || k === "R" || k === "L") st.gal = shots.length ? (st.gal + 1) % shots.length : 0;
+    if (k === "LEFT") st.gal = shots.length ? (st.gal - 1 + shots.length) % shots.length : 0;
+    if (k === "TRI" || k === "CIR") st.gallery = false;
+    return;
+  }
+  if (k === "RIGHT" || k === "L") select(st.sel + 1);
+  if (k === "LEFT") select(st.sel - 1);
+  if (k === "UP") stepEv(1);
+  if (k === "DOWN") stepEv(-1);
+  if (k === "TRI") { st.gallery = true; st.gal = 0; }
+  if (k === "SQ") st.grid = (st.grid + 1) % 3;
+  if (k === "CIR") { st.front = !st.front; grabFrame(); }
+  if (k === "SEL") st.ui = !st.ui;
+  if (k === "R") shoot();
+}
+document.querySelectorAll("button").forEach(b => b.addEventListener("click", () => press(b.dataset.k)));
+document.querySelectorAll(".shell .hw").forEach(g => {
+  g.addEventListener("click", () => press(g.dataset.k));
+  g.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); press(g.dataset.k); } });
+});
+const KEYS = { q: "L", e: "R", x: "R", ArrowLeft: "LEFT", ArrowRight: "RIGHT", ArrowUp: "UP", ArrowDown: "DOWN", "1": "TRI", "2": "SQ", "3": "CIR", Tab: "SEL" };
+addEventListener("keydown", e => { const k = KEYS[e.key]; if (k) { e.preventDefault(); press(k); } });
+
+/* your own photo: file picker or drag and drop, read locally */
+function useFile(f) {
+  if (!f || !f.type.startsWith("image/")) return;
+  const r = new FileReader(); r.onload = () => loadPhoto(r.result); r.readAsDataURL(f);
+}
+document.getElementById("file").addEventListener("change", e => useFile(e.target.files[0]));
+const vita = document.getElementById("vita");
+vita.addEventListener("dragover", e => { e.preventDefault(); vita.classList.add("drop"); });
+vita.addEventListener("dragleave", () => vita.classList.remove("drop"));
+vita.addEventListener("drop", e => { e.preventDefault(); vita.classList.remove("drop"); useFile(e.dataTransfer.files[0]); });
+
+/* touch: the same rules as the Vita front panel */
+let drag = null;
+function pos(e) { const r = cv.getBoundingClientRect(); return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height]; }
+function onControl(x, y) {
+  if (!st.ui || st.gallery) return null;
+  if (Math.hypot(x - SHUT_X, y - SHUT_Y) <= SHUT_R + 6) return { t: "shutter" };
+  for (const b of SIDE) if (Math.hypot(x - SIDE_X, y - b.y) <= SIDE_R + 6) return { t: b.id };
+  for (let i = 0; i < TILES; i++) {
+    const tx = tileX(i);
+    if (x >= tx - 4 && x <= tx + TILE_W + 4 && y >= ROW_Y - 12 && y <= ROW_Y + TILE_H + 30) return { t: "tile", i };
+  }
+  return null;
+}
+cv.addEventListener("pointerdown", e => {
+  const [x, y] = pos(e);
+  drag = { x0: x, y0: y, ev0: st.ev, mode: null, ctl: onControl(x, y) };
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener("pointermove", e => {
+  if (!drag || drag.ctl || st.gallery) return;
+  const [x, y] = pos(e), dx = x - drag.x0, dy = y - drag.y0;
+  if (!drag.mode && Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) {
+    drag.mode = "ev";
+    if (!st.ring || st.ringT <= 0) st.ring = { x: drag.x0, y: drag.y0 };
+  }
+  if (drag.mode === "ev") { setEv(snapEv(drag.ev0 - dy / EV_PX * 10)); st.ringT = 150; }
+});
+cv.addEventListener("pointerup", e => {
+  if (!drag) return;
+  const [x, y] = pos(e), dx = x - drag.x0, dy = y - drag.y0, d = drag;
+  drag = null;
+  const swipe = Math.abs(dx) > 80 && Math.abs(dx) > Math.abs(dy) * 1.5 ? (dx < 0 ? 1 : -1) : 0;
+  if (st.gallery) {
+    if (swipe && shots.length) st.gal = (st.gal + swipe + shots.length) % shots.length;
+    else if (Math.hypot(dx, dy) < 20) st.gallery = false;
+    return;
+  }
+  if (d.mode === "ev") return;
+  if (d.ctl && Math.hypot(dx, dy) < 20) {
+    const t = d.ctl.t;
+    if (t === "shutter") shoot();
+    if (t === "gallery") { st.gallery = true; st.gal = 0; }
+    if (t === "flip") { st.front = !st.front; grabFrame(); }
+    if (t === "grid") st.grid = (st.grid + 1) % 3;
+    if (t === "night") { st.night = !st.night; dirty = true; }
+    if (t === "tile") select(d.ctl.i);
+    return;
+  }
+  if (swipe) { select(st.sel + swipe); return; }
+  if (Math.hypot(dx, dy) < 20) {
+    if (!st.ui) { st.ui = true; return; }
+    st.ring = { x: d.x0, y: d.y0 }; st.ringT = 150;
+  }
+});
+
+loadPhoto("sample.png");
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

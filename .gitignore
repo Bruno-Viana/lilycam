@@ -1,0 +1,10 @@
+# build output (the vpk ships as a GitHub release asset)
+build/
+*.vpk
+*.self
+*.velf
+eboot.bin
+param.sfo
+
+# local filter previews rendered from personal photos
+preview/
