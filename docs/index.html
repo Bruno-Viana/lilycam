@@ -27,6 +27,7 @@
   button:hover, label.btn:hover { border-color: #7d77b8; }
   label.btn input { display: none; }
   .accent { border-color: #7d77b8; }
+  a { color: #b9b2f0; }
   p { color: var(--muted); text-align: center; margin: 14px auto 0; max-width: 860px; }
   kbd { background: var(--key); border: 1px solid var(--keyb); border-radius: 4px; padding: 0 5px; font-size: 12px; }
   a { color: #c4bff0; }
@@ -115,7 +116,7 @@
       <g class="hw" data-k="CIR" role="button" tabindex="0" aria-label="circle">
         <circle cx="1665" cy="282" r="32" fill="url(#gKey)" stroke="#45444d" stroke-width="2"/>
         <circle cx="1665" cy="282" r="12"/></g>
-      <g class="hw" data-k="R" role="button" tabindex="0" aria-label="cross">
+      <g class="hw" data-k="X" role="button" tabindex="0" aria-label="cross">
         <circle cx="1595" cy="352" r="32" fill="url(#gKey)" stroke="#45444d" stroke-width="2"/>
         <path d="M1585 342 l20 20 M1605 342 l-20 20"/></g>
       <g class="hw" data-k="SQ" role="button" tabindex="0" aria-label="square">
@@ -167,18 +168,23 @@
     <button data-k="RIGHT">→ look</button>
     <button data-k="UP">↑ brighter</button>
     <button data-k="DOWN">↓ darker</button>
+    <button data-k="L">L · photo / video</button>
     <button data-k="TRI">△ · gallery</button>
     <button data-k="SQ">□ · grid</button>
     <button data-k="CIR">○ · flip</button>
     <button data-k="SEL">select · hide UI</button>
-    <button data-k="R">R / ✕ · shutter</button>
-    <button data-k="SAVE">⤓ download photo</button>
+    <button data-k="R">R / ✕ · shutter / record</button>
+    <button data-k="SAVE">⤓ download</button>
   </div>
   <p>The looks here run the same filter code as the Vita app, pixel for pixel, on a 640×360 frame like the Vita camera's.
-     Pick a photo of your own (or drop one on the screen) to see how each look grades it. Nothing is uploaded: it all runs in your browser.</p>
+     Pick a photo of your own (or drop one on the screen) to see how each look grades it. Switch to video mode to record a silent clip and play it back in the gallery.
+     Nothing is uploaded: it all runs in your browser.</p>
   <p>Touch the picture and drag up or down for exposure, swipe sideways to change look, tap a thumbnail, or use the round buttons on the right. The D-pad, face buttons and SELECT on the handheld work too.
-     Keys: <kbd>←</kbd><kbd>→</kbd> look · <kbd>↑</kbd><kbd>↓</kbd> exposure · <kbd>1</kbd> △ gallery · <kbd>2</kbd> □ grid · <kbd>3</kbd> ○ flip ·
-     <kbd>E</kbd>/<kbd>X</kbd> shutter · <kbd>Tab</kbd> hide UI</p>
+     Keys: <kbd>Q</kbd> photo / video · <kbd>←</kbd><kbd>→</kbd> look · <kbd>↑</kbd><kbd>↓</kbd> exposure · <kbd>1</kbd> △ gallery · <kbd>2</kbd> □ grid · <kbd>3</kbd> ○ flip ·
+     <kbd>E</kbd>/<kbd>X</kbd> shutter · <kbd>Tab</kbd> hide UI.
+     In the gallery: <kbd>X</kbd> play · <kbd>1</kbd> △ delete · <kbd>3</kbd> ○ back.
+     <a href="https://github.com/Bruno-Viana/lilycam/releases/latest">Get it for the Vita</a> ·
+     <a href="https://github.com/Bruno-Viana/lilycam/blob/main/CHANGELOG.md">what's new</a></p>
 </main>
 <script src="filter.js"></script>
 <script>
@@ -191,9 +197,10 @@ const FONT = '"Segoe UI", "Yu Gothic UI", "Hiragino Sans", "Meiryo", sans-serif'
 const PGF_PX = 20;
 
 /* layout from src/main.c */
-const TILE_W = 88, TILE_H = 50, GAP = 8, TILES = LOOKS.length + 1, ROW_X = 40, ROW_Y = 452;
+const TILE_W = 80, TILE_H = 45, GAP = 6, TILES = LOOKS.length + 1, ROW_X = 40, ROW_Y = 452;
 const SHUT_X = 884, SHUT_Y = 482, SHUT_R = 32, SIDE_X = 896, SIDE_R = 24;
-const SIDE = [{ id: "gallery", y: 150 }, { id: "flip", y: 212 }, { id: "grid", y: 274 }, { id: "night", y: 336 }];
+const SIDE = [{ id: "video", y: 136 }, { id: "gallery", y: 192 }, { id: "flip", y: 248 }, { id: "grid", y: 304 }, { id: "night", y: 360 }];
+const VERSION = "1.40", INK = "rgb(84,74,150)", RED = "rgb(255,70,100)";
 const EV_STEPS = [-20, -17, -15, -13, -10, -7, -5, -3, 0, 3, 5, 7, 10, 13, 15, 17, 20];
 const EV_PX = 40;
 const NIGHT_EV = 7; /* night mode is the camera's longer exposure; approximated as +0.7 EV */
@@ -258,8 +265,22 @@ function processFrame() {
 /* ---------- drawing (mirrors the vita2d UI) ---------- */
 const cv = document.getElementById("scr"), cx = cv.getContext("2d");
 const st = { sel: 1, grid: 0, ui: true, front: false, night: false, ev: 0, flash: 0, toast: 0, msg: "", press: 0,
-             ring: null, ringT: 0, gallery: false, gal: 0 };
-const shots = [];
+             ring: null, ringT: 0, gallery: false, gal: 0, video: false, ask: false };
+const shots = []; /* photos and clips, newest first */
+/* like the app: the last look, grid and night mode come back next time */
+try {
+  const o = JSON.parse(localStorage.getItem("lilycam") || "{}"), i = LOOKS.findIndex(l => l[0] === o.look);
+  if (o.look === "off") st.sel = 0; else if (i >= 0) st.sel = i + 1;
+  if (o.grid === 1 || o.grid === 2) st.grid = o.grid;
+  st.night = o.night === true;
+} catch (e) { /* storage blocked: start with the defaults */ }
+let remembered = "";
+function remember() {
+  const o = JSON.stringify({ look: st.sel ? LOOKS[st.sel - 1][0] : "off", grid: st.grid, night: st.night });
+  if (o === remembered) return;
+  remembered = o;
+  try { localStorage.setItem("lilycam", o); } catch (e) { /* not saved, nothing else to do */ }
+}
 const lift = new Array(TILES).fill(0);
 
 function rgba(r, g, b, a) { return `rgba(${r},${g},${b},${a / 255})`; }
@@ -290,6 +311,9 @@ function icon(cx, id, x, y, on) {
     cx.strokeRect(x - 10, y - 5, 16, 12);
     cx.beginPath(); cx.moveTo(x - 10, y + 7); cx.lineTo(x - 5, y + 1); cx.lineTo(x - 1, y + 5); cx.lineTo(x + 2, y + 2); cx.lineTo(x + 6, y + 7); cx.stroke();
     cx.beginPath(); cx.arc(x + 2, y - 2, 2, 0, Math.PI * 2); cx.fill();
+  } else if (id === "video") {
+    cx.strokeRect(x - 12, y - 7, 16, 14);
+    cx.beginPath(); cx.moveTo(x + 5, y); cx.lineTo(x + 11, y - 6); cx.lineTo(x + 11, y + 6); cx.closePath(); cx.fill();
   } else if (id === "flip") {
     cx.beginPath(); cx.arc(x, y, 10, 3.61, 6.13); cx.stroke();
     cx.beginPath(); cx.moveTo(x + 10, y - 11); cx.lineTo(x + 10, y - 4); cx.lineTo(x + 4, y - 6); cx.stroke();
@@ -310,7 +334,7 @@ function icon(cx, id, x, y, on) {
   }
 }
 function sideButton(b) {
-  const on = (b.id === "grid" && st.grid > 0) || (b.id === "night" && st.night);
+  const on = (b.id === "grid" && st.grid > 0) || (b.id === "night" && st.night) || (b.id === "video" && st.video);
   cx.save();
   cx.beginPath(); cx.arc(SIDE_X, b.y, SIDE_R, 0, Math.PI * 2);
   cx.fillStyle = on ? rgba(255, 255, 255, 235) : rgba(30, 22, 70, 120); cx.fill();
@@ -353,24 +377,44 @@ function clock(now) {
   rect(934, 34, 3, 6, bw); rect(907, 33, 24 * .8, 8, bw);
 }
 
+function secs(t) { t = Math.floor(t); return `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`; }
+function playTri(x, y, r) {
+  cx.beginPath(); cx.moveTo(x - r * .6, y - r); cx.lineTo(x + r, y); cx.lineTo(x - r * .6, y + r); cx.closePath();
+  cx.fillStyle = rgba(255, 255, 255, 240); cx.fill();
+}
+const BTN = { y: 286, w: 150, h: 46, yes: { x: W / 2 - 162 }, no: { x: W / 2 + 12 } };
 function drawGallery() {
   rect(0, 0, W, H, "#000");
-  if (shots.length) {
-    const im = shots[st.gal].img;
-    if (im.complete) cx.drawImage(im, 0, 0, W, H);
-  } else txt(W / 2, H / 2, .9, 220, "no photos yet  ·  まだありません", "center");
-  fade(0, 96, 70, 0); fade(H, 440, 80, 0);
-  txt(26, 30, .62, 215, "lily cam  ·  りりい・かめら");
-  txt(26, 68, 1.2, 255, "gallery");
-  if (shots.length) {
-    txt(934, 48, .8, 235, `${st.gal + 1} / ${shots.length}`, "right");
-    txt(26, H - 24, .66, 225, `${shots[st.gal].look}  ·  ←/→ browse  ·  △/○ back`);
-  } else txt(26, H - 24, .66, 225, "△/○ back");
+  const s = shots[st.gal];
+  if (!s) txt(W / 2, H / 2, .9, 220, "no photos yet  ·  まだ写真がありません", "center");
+  else if (s.video && s.started && s.video.readyState >= 2) cx.drawImage(s.video, 0, 0, W, H);
+  else if (s.video || s.img.complete) cx.drawImage(s.img, 0, 0, W, H);
+  if (playing(s)) return; /* a clip fills the whole screen, like on the Vita */
+  if (s && s.video) {
+    cx.beginPath(); cx.arc(W / 2, H / 2, 40, 0, Math.PI * 2); cx.fillStyle = rgba(12, 10, 24, 140); cx.fill(); stroke(2, 230); cx.stroke();
+    playTri(W / 2 + 4, H / 2, 16);
+    txt(W / 2, H / 2 + 76, .75, 240, `video  ·  ${secs(s.len)}  ·  ✕  play`, "center");
+  }
+  rect(0, 0, W, 84, rgba(12, 10, 24, 120)); rect(0, H - 40, W, 40, rgba(12, 10, 24, 120));
+  txt(26, 30, .62, 215, `lily cam ${VERSION}  ·  りりい・かめら`);
+  txt(26, 66, 1.1, 255, s ? `${st.gal + 1} / ${shots.length}` : "gallery");
+  if (s) txt(934, 64, .8, 225, s.look, "right");
+  txt(W / 2, 528, .68, 230, !s ? "○  back" : `${s.video ? "✕  play     " : ""}←  →  browse     △  delete     ○  back`, "center");
+  if (!st.ask) return;
+  rect(0, 0, W, H, rgba(8, 6, 18, 150));
+  rect(W / 2 - 210, 172, 420, 186, "rgb(36,30,72)");
+  txt(W / 2, 224, 1.1, 255, `delete this ${s.video ? "video" : "photo"}?`, "center");
+  txt(W / 2, 258, .64, 215, "can't be undone", "center");
+  rect(BTN.yes.x, BTN.y, BTN.w, BTN.h, rgba(255, 255, 255, 235));
+  cx.fillStyle = INK; cx.font = `${PGF_PX * .8}px ${FONT}`; cx.textAlign = "center"; cx.fillText("✕  delete", BTN.yes.x + BTN.w / 2, BTN.y + 29);
+  rect(BTN.no.x, BTN.y, BTN.w, BTN.h, rgba(255, 255, 255, 40));
+  txt(BTN.no.x + BTN.w / 2, BTN.y + 29, .8, 245, "○  keep", "center");
 }
 
 let lastProc = 0;
 function draw(t) {
   if (t - lastProc > 30) { processFrame(); lastProc = t; }
+  remember();
   if (st.gallery) { drawGallery(); requestAnimationFrame(draw); return; }
   const now = new Date();
   rect(0, 0, W, H, "#000");
@@ -390,14 +434,16 @@ function draw(t) {
     fade(0, 96, 70, 0);
     fade(H, 410, 80, 0);
     const on = st.sel > 0, L = on ? LOOKS[st.sel - 1] : null;
-    txt(26, 30, .62, 215, "lily cam  ·  りりい・かめら");
+    txt(26, 30, .62, 215, `lily cam ${VERSION}  ·  りりい・かめら`);
     txt(26, 68, 1.45, 255, on ? L[0] : "no filter");
     if (on) { cx.font = `${Math.round(PGF_PX * 1.45)}px ${FONT}`; const w = cx.measureText(L[0]).width; txt(26 + w + 12, 68, .95, 235, L[1]); }
     clock(now);
     const parts = [st.front ? "front" : "back"];
     if (st.ev) parts.push(`EV ${evText(st.ev)}`);
     if (st.night) parts.push("night");
-    parts.push(`${shots.length} saved`);
+    const clips = shots.filter(s => s.video).length;
+    parts.push(`${shots.length - clips} saved`);
+    if (clips) parts.push(`${clips} ${clips === 1 ? "video" : "videos"}`);
     txt(934, 72, .66, 225, parts.join("  ·  "), "right");
 
     SIDE.forEach(sideButton);
@@ -417,9 +463,14 @@ function draw(t) {
 
     const pr = st.press > 0 ? .9 : 1;
     cx.beginPath(); cx.arc(SHUT_X, SHUT_Y, SHUT_R, 0, Math.PI * 2); stroke(3, 240); cx.stroke();
-    cx.beginPath(); cx.arc(SHUT_X, SHUT_Y, (SHUT_R - 7) * pr, 0, Math.PI * 2); cx.fillStyle = rgba(255, 255, 255, 215); cx.fill();
-    txt(SHUT_X, SHUT_Y + SHUT_R + 26, .62, 210, "R · ✕", "center");
+    if (rec) rect(SHUT_X - 12 * pr, SHUT_Y - 12 * pr, 24 * pr, 24 * pr, RED);
+    else { cx.beginPath(); cx.arc(SHUT_X, SHUT_Y, (SHUT_R - 7) * pr, 0, Math.PI * 2); cx.fillStyle = st.video ? RED : rgba(255, 255, 255, 215); cx.fill(); }
+    txt(SHUT_X, SHUT_Y + SHUT_R + 26, .62, 210, st.video ? "rec · R · ✕" : "R · ✕", "center");
     if (st.press > 0) st.press--;
+  }
+  if (rec) {
+    if (t % 1000 < 667) { cx.beginPath(); cx.arc(W / 2 - 62, 40, 7, 0, Math.PI * 2); cx.fillStyle = RED; cx.fill(); }
+    txt(W / 2 - 46, 48, .95, 255, `REC  ${secs((performance.now() - rec.t0) / 1000)}`);
   }
   exposureRing();
 
@@ -442,13 +493,65 @@ function shoot() {
   const c = document.createElement("canvas"); c.width = W; c.height = H;
   const g = c.getContext("2d"); g.imageSmoothingQuality = "high"; g.drawImage(outCv, 0, 0, W, H);
   const url = c.toDataURL("image/jpeg", .92), img = new Image(); img.src = url;
-  shots.unshift({ url, img, look: st.sel ? LOOKS[st.sel - 1][0] : "no filter" });
+  shots.unshift({ url, img, look: lookName(), ext: "jpg" });
   st.flash = .9; st.toast = 90; st.press = 8; st.msg = "saved to photos  ·  保存しました";
+}
+function lookName() { return st.sel ? LOOKS[st.sel - 1][0] : "no filter"; }
+function say(msg, t) { st.msg = msg; st.toast = t || 120; }
+
+/* video mode: records the filtered 640x360 picture with the browser's own encoder */
+let rec = null;
+function toggleRecording() {
+  st.press = 8;
+  if (rec) { rec.mr.stop(); return; }
+  if (!raw) return;
+  const type = window.MediaRecorder && ["video/webm;codecs=vp9", "video/webm", "video/mp4"].find(m => MediaRecorder.isTypeSupported(m));
+  if (!type || !outCv.captureStream) { say("this browser can't record video"); return; }
+  const chunks = [], look = lookName(), poster = document.createElement("canvas");
+  poster.width = W; poster.height = H; poster.getContext("2d").drawImage(outCv, 0, 0, W, H);
+  let mr;
+  try { mr = new MediaRecorder(outCv.captureStream(30), { mimeType: type, videoBitsPerSecond: 8e6 }); mr.start(500); }
+  catch (e) { say("this browser can't record video"); return; }
+  const mine = rec = { mr, t0: performance.now() };
+  mr.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  mr.onstop = () => {
+    const len = (performance.now() - mine.t0) / 1000;
+    mr.stream.getTracks().forEach(k => k.stop());
+    rec = null;
+    if (!chunks.length) { say("that clip was too short"); return; }
+    const url = URL.createObjectURL(new Blob(chunks, { type })), video = document.createElement("video");
+    video.muted = true; video.playsInline = true; video.preload = "auto"; video.src = url;
+    shots.unshift({ url, img: poster, video, len, look, ext: type.includes("mp4") ? "mp4" : "webm" });
+    if (st.gallery) st.gal = 0;
+    say("video saved");
+  };
+}
+function shutter() { if (st.video) toggleRecording(); else shoot(); }
+function toggleVideo() { if (!rec) st.video = !st.video; }
+
+/* gallery */
+function playing(s) { return s && s.video && !s.video.paused && !s.video.ended; }
+function stopPlayback() { for (const s of shots) if (s.video && s.started) { s.video.pause(); s.video.currentTime = 0; s.started = false; } }
+function openGallery() { if (rec) toggleRecording(); st.gallery = true; st.gal = 0; st.ask = false; }
+function closeGallery() { stopPlayback(); st.gallery = false; st.ask = false; }
+function browse(d) { if (shots.length) { stopPlayback(); st.gal = (st.gal + d + shots.length) % shots.length; } }
+function playPause() {
+  const s = shots[st.gal];
+  if (!s || !s.video) return;
+  if (playing(s)) s.video.pause();
+  else { s.started = true; const p = s.video.play(); if (p) p.catch(() => { s.started = false; }); }
+}
+function removeCurrent() {
+  st.ask = false;
+  stopPlayback();
+  const s = shots.splice(st.gal, 1)[0];
+  if (s && s.video) { s.video.removeAttribute("src"); URL.revokeObjectURL(s.url); }
+  st.gal = Math.max(0, Math.min(st.gal, shots.length - 1));
 }
 function download() {
   if (!shots.length) shoot();
   const s = shots[st.gallery ? st.gal : 0]; if (!s) return;
-  const a = document.createElement("a"); a.href = s.url; a.download = `lilycam_${s.look.replace(/\s/g, "")}.jpg`; a.click();
+  const a = document.createElement("a"); a.href = s.url; a.download = `lilycam_${s.look.replace(/\s/g, "")}.${s.ext}`; a.click();
 }
 function snapEv(v) { return EV_STEPS.reduce((b, s) => Math.abs(s - v) < Math.abs(b - v) ? s : b, 0); }
 function setEv(v) { if (v !== st.ev) { st.ev = v; dirty = true; } }
@@ -462,28 +565,32 @@ function press(k) {
   if (k === "SAMPLE") { loadPhoto("sample.png"); return; }
   if (k === "SAVE") { download(); return; }
   if (st.gallery) {
-    if (k === "RIGHT" || k === "R" || k === "L") st.gal = shots.length ? (st.gal + 1) % shots.length : 0;
-    if (k === "LEFT") st.gal = shots.length ? (st.gal - 1 + shots.length) % shots.length : 0;
-    if (k === "TRI" || k === "CIR") st.gallery = false;
+    if (st.ask) { if (k === "X") removeCurrent(); if (k === "CIR") st.ask = false; return; }
+    if (k === "RIGHT" || k === "R") browse(1);
+    if (k === "LEFT" || k === "L") browse(-1);
+    if (k === "X") playPause();
+    if (k === "TRI" && shots.length) st.ask = true;
+    if (k === "CIR") closeGallery();
     return;
   }
-  if (k === "RIGHT" || k === "L") select(st.sel + 1);
+  if (k === "L") toggleVideo();
+  if (k === "RIGHT") select(st.sel + 1);
   if (k === "LEFT") select(st.sel - 1);
   if (k === "UP") stepEv(1);
   if (k === "DOWN") stepEv(-1);
-  if (k === "TRI") { st.gallery = true; st.gal = 0; }
+  if (k === "TRI") openGallery();
   if (k === "SQ") st.grid = (st.grid + 1) % 3;
   if (k === "CIR") { st.front = !st.front; grabFrame(); }
   if (k === "SEL") st.ui = !st.ui;
-  if (k === "R") shoot();
+  if (k === "R" || k === "X") shutter();
 }
 document.querySelectorAll("button").forEach(b => b.addEventListener("click", () => press(b.dataset.k)));
 document.querySelectorAll(".shell .hw").forEach(g => {
   g.addEventListener("click", () => press(g.dataset.k));
   g.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); press(g.dataset.k); } });
 });
-const KEYS = { q: "L", e: "R", x: "R", ArrowLeft: "LEFT", ArrowRight: "RIGHT", ArrowUp: "UP", ArrowDown: "DOWN", "1": "TRI", "2": "SQ", "3": "CIR", Tab: "SEL" };
-addEventListener("keydown", e => { const k = KEYS[e.key]; if (k) { e.preventDefault(); press(k); } });
+const KEYS = { q: "L", e: "R", x: "X", ArrowLeft: "LEFT", ArrowRight: "RIGHT", ArrowUp: "UP", ArrowDown: "DOWN", "1": "TRI", "2": "SQ", "3": "CIR", Tab: "SEL" };
+addEventListener("keydown", e => { const k = KEYS[e.key.length === 1 ? e.key.toLowerCase() : e.key]; if (!k || e.ctrlKey || e.metaKey || e.altKey) return; e.preventDefault(); if (!e.repeat || /LEFT|RIGHT|UP|DOWN/.test(k)) press(k); });
 
 /* your own photo: file picker or drag and drop, read locally */
 function useFile(f) {
@@ -529,15 +636,19 @@ cv.addEventListener("pointerup", e => {
   drag = null;
   const swipe = Math.abs(dx) > 80 && Math.abs(dx) > Math.abs(dy) * 1.5 ? (dx < 0 ? 1 : -1) : 0;
   if (st.gallery) {
-    if (swipe && shots.length) st.gal = (st.gal + swipe + shots.length) % shots.length;
-    else if (Math.hypot(dx, dy) < 20) st.gallery = false;
+    const tap = Math.hypot(dx, dy) < 20, on = b => x >= b.x && x <= b.x + BTN.w && y >= BTN.y && y <= BTN.y + BTN.h;
+    if (st.ask) { if (tap && on(BTN.yes)) removeCurrent(); else if (tap && on(BTN.no)) st.ask = false; }
+    else if (swipe) browse(swipe);
+    else if (tap && shots.length && shots[st.gal].video) playPause();
+    else if (tap) closeGallery();
     return;
   }
   if (d.mode === "ev") return;
   if (d.ctl && Math.hypot(dx, dy) < 20) {
     const t = d.ctl.t;
-    if (t === "shutter") shoot();
-    if (t === "gallery") { st.gallery = true; st.gal = 0; }
+    if (t === "shutter") shutter();
+    if (t === "video") toggleVideo();
+    if (t === "gallery") openGallery();
     if (t === "flip") { st.front = !st.front; grabFrame(); }
     if (t === "grid") st.grid = (st.grid + 1) % 3;
     if (t === "night") { st.night = !st.night; dirty = true; }

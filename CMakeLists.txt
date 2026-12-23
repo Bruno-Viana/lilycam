@@ -13,15 +13,19 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "lily cam")
 set(VITA_TITLEID  "LILY00001")
-set(VITA_VERSION  "01.00")
+set(VITA_VERSION  "01.40")
 
+add_compile_definitions(LILY_VERSION="1.40")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=gnu11 -O3 -mcpu=cortex-a9 -mfpu=neon -ffast-math -Wall")
 
 add_executable(${PROJECT_NAME}
   src/main.c
   src/filter.c
   src/save.c
-  src/sound.c
+  src/record.c
+  src/gallery.c
+  src/player.c
+  src/fast.c
 )
 
 target_link_libraries(${PROJECT_NAME}
@@ -41,6 +45,10 @@ target_link_libraries(${PROJECT_NAME}
   SceRtc_stub
   SceAudio_stub
   ScePhotoExport_stub
+  SceJpegEnc_stub
+  SceAudioIn_stub
+  SceMotion_stub
+  SceKernelDmacMgr_stub
   freetype
   png
   jpeg

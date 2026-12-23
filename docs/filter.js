@@ -14,8 +14,9 @@ const LOOKS = [
   {"name":"hatsukoi","jp":"初恋","sat":0.85,"mix":[1.06,0.02,-0.02,0.0,1.0,0.0,0.0,0.0,0.95],"exp":1.05,"con":-0.2,"sh":[0.14,0.1,0.16],"hi":[1.0,0.95,0.95],"mid":[0.03,-0.01,0.01],"thr":160,"bt":[1.0,0.85,0.88],"bs":0.9,"grain":4,"ca":1,"vt":255,"vs":0.2},
   {"name":"kioku","jp":"記憶","sat":0.8,"mix":[1.05,0.05,0.0,0.0,1.0,0.0,0.0,0.0,0.85],"exp":1.05,"con":0.1,"sh":[0.13,0.1,0.08],"hi":[0.98,0.95,0.84],"mid":[0.02,0.01,-0.03],"thr":190,"bt":[1.0,0.9,0.75],"bs":0.6,"grain":9,"ca":1,"vt":0,"vs":0.25},
   {"name":"mizu","jp":"水","sat":1.2,"mix":[0.92,0.04,0.04,0.0,1.02,0.0,0.0,0.06,1.02],"exp":1.03,"con":0.15,"sh":[0.0,0.06,0.1],"hi":[0.95,1.0,1.0],"mid":[-0.03,0.02,0.03],"thr":185,"bt":[0.85,1.0,1.0],"bs":0.8,"grain":4,"ca":1,"vt":255,"vs":0.12},
-  {"name":"umi","jp":"海","sat":1.2,"mix":[0.92,0.04,0.04,0.0,1.02,0.0,0.0,0.06,1.02],"exp":0.93,"con":0.18,"sh":[0.0,0.05,0.09],"hi":[0.88,0.95,0.97],"mid":[-0.03,0.02,0.03],"thr":200,"bt":[0.85,1.0,1.0],"bs":0.6,"grain":4,"ca":1,"vt":0,"vs":0.15}
-].map(L => { for (const k of ["sat","exp","con","bs","vs"]) L[k] = f(L[k]);
+  {"name":"umi","jp":"海","sat":1.2,"mix":[0.92,0.04,0.04,0.0,1.02,0.0,0.0,0.06,1.02],"exp":0.93,"con":0.18,"sh":[0.0,0.05,0.09],"hi":[0.88,0.95,0.97],"mid":[-0.03,0.02,0.03],"thr":200,"bt":[0.85,1.0,1.0],"bs":0.6,"grain":4,"ca":1,"vt":0,"vs":0.15},
+  {"name":"ao","jp":"青","sat":1.2,"mix":[0.9,0.06,0.04,0.02,0.98,0.02,0.0,0.06,1.1],"exp":1.18,"con":0.36,"sh":[0.0,0.03,0.17],"hi":[0.94,0.98,1.0],"mid":[-0.15,-0.02,0.13],"thr":168,"bt":[0.76,0.89,1.0],"bs":0.95,"grain":5,"ca":2,"vt":255,"vs":0.15,"warm":1.0}
+].map(L => { L.warm = L.warm || 0; for (const k of ["sat","exp","con","bs","vs","warm"]) L[k] = f(L[k]);
   for (const k of ["mix","sh","hi","mid","bt"]) L[k] = L[k].map(f); return L; });
 const LOOK_COUNT = LOOKS.length;
 
@@ -26,8 +27,8 @@ const vigbase = new Uint8Array(FW * FH), vig = new Uint8Array(FW * FH);
 const bloom = new Uint8Array(BW * BH);
 const x0t = new Uint8Array(FW), wxt = new Uint8Array(FW);
 const bt256 = new Int32Array(3);
-let g_ca = 0, g_vt = 0, g_thr = 0, nox = 0, noy = 0;
-const tmat = [], tlut = [];
+let g_ca = 0, g_vt = 0, g_thr = 0, g_warm = 0, nox = 0, noy = 0;
+const tmat = [], tlut = [], twarm = [];
 let rng = 2463534242;
 
 function xs() {
@@ -38,6 +39,15 @@ function xs() {
 }
 const clamp8 = v => v < 0 ? 0 : v > 255 ? 255 : v;
 const lroundf = x => x < 0 ? -Math.round(-x) : Math.round(x);
+
+/* warm lift: the warmer the pixel (r - b), the more g and b are pulled up to r.
+ * Fully on from r - b = 64 (skin); blues untouched. Returns [g, b]. */
+function warm_lift(wk, r, g, b) {
+  const d = r - b;
+  if (d <= 0) return [g, b];
+  const t = d >= 64 ? wk : (d * wk) >> 6;
+  return [g + (((r - g) * t) >> 8), b + (((r - b) * t) >> 8)];
+}
 
 function build_tables(i, m9, l) {
   const L = LOOKS[i], lw = [f(.299), f(.587), f(.114)], S = new Array(9);
@@ -76,6 +86,7 @@ function filter_init() {
     tmat[i] = new Int32Array(9);
     tlut[i] = [new Uint8Array(256), new Uint8Array(256), new Uint8Array(256)];
     build_tables(i, tmat[i], tlut[i]);
+    twarm[i] = lroundf(f(LOOKS[i].warm * 256));
   }
   filter_set_look(0);
 }
@@ -87,7 +98,7 @@ function filter_set_look(i) {
   for (let c = 0; c < 3; c++) bt256[c] = lroundf(f(f(L.bt[c] * L.bs) * 256));
   for (let k = 0; k < 256 * 256; k++) noise[k] = Math.trunc(base_noise[k] * L.grain / 128);
   for (let k = 0; k < FW * FH; k++) vig[k] = Math.trunc(f(vigbase[k] * L.vs));
-  g_ca = L.ca; g_vt = L.vt; g_thr = L.thr;
+  g_ca = L.ca; g_vt = L.vt; g_thr = L.thr; g_warm = twarm[i];
 }
 
 /* colour-only thumbnail of look i (i < 0 = no filter), nearest-neighbour */
@@ -97,7 +108,9 @@ function filter_thumb(i, src, sw, sh, dst, w, h) {
     const ry = Math.trunc((y * sh + (sh >> 1)) / h) * sw;
     for (let x = 0; x < w; x++) {
       const s = (ry + Math.trunc((x * sw + (sw >> 1)) / w)) * 4, o = (y * w + x) * 4;
-      const r = src[s], g = src[s + 1], b = src[s + 2];
+      const r = src[s];
+      let g = src[s + 1], b = src[s + 2];
+      if (m && twarm[i]) [g, b] = warm_lift(twarm[i], r, g, b);
       if (!m) { dst[o] = r; dst[o + 1] = g; dst[o + 2] = b; dst[o + 3] = 255; continue; }
       dst[o]     = tlut[i][0][clamp8((m[0] * r + m[1] * g + m[2] * b) >> 8)];
       dst[o + 1] = tlut[i][1][clamp8((m[3] * r + m[4] * g + m[5] * b) >> 8)];
@@ -141,7 +154,7 @@ function filter_prepare(src) {
 }
 
 function filter_rows(src, dst, y0, y1) {
-  const colrow = new Int32Array(BW), ca = g_ca, vt = g_vt;
+  const colrow = new Int32Array(BW), ca = g_ca, vt = g_vt, wk = g_warm;
   const [m0, m1, m2, m3, m4, m5, m6, m7, m8] = mat, [b0, b1, b2] = bt256;
   const l0 = lut[0], l1 = lut[1], l2 = lut[2];
   for (let y = y0; y < y1; y++) {
@@ -154,7 +167,9 @@ function filter_rows(src, dst, y0, y1) {
     for (let x = 0; x < FW; x++) {
       let xr = x + ca; if (xr >= FW) xr = FW - 1;
       let xb = x - ca; if (xb < 0) xb = 0;
-      const r = src[row + xr * 4], g = src[row + x * 4 + 1], b = src[row + xb * 4 + 2];
+      const r = src[row + xr * 4];
+      let g = src[row + x * 4 + 1], b = src[row + xb * 4 + 2];
+      if (wk) [g, b] = warm_lift(wk, r, g, b);
       let R = l0[clamp8((m0 * r + m1 * g + m2 * b) >> 8)];
       let G = l1[clamp8((m3 * r + m4 * g + m5 * b) >> 8)];
       let B = l2[clamp8((m6 * r + m7 * g + m8 * b) >> 8)];

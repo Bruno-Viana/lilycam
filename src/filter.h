@@ -11,7 +11,7 @@
 
 /* A "look" is a pure colour grade: no overlays, frames or text.
  * Pipeline per pixel:
- *   chroma shift -> 3x3 colour matrix (saturation * channel mix)
+ *   chroma shift -> warm lift (optional) -> 3x3 colour matrix (saturation * channel mix)
  *   -> per-channel tone LUT (exposure, contrast, split-tone)
  *   -> soft highlight bloom (screen) -> luma grain -> edge haze/falloff */
 typedef struct {
@@ -27,10 +27,12 @@ typedef struct {
     int   ca;           /* chromatic shift in px */
     int   vt;           /* edge target: 0 = darken, 255 = haze to white */
     float vs;           /* edge strength */
+    float warm;         /* warm lift: pulls warm tones (r > b, i.e. skin) up to their red
+                         * level so they go pale/white while blues stay blue. 0 = off */
 } Look;
 
 #ifndef LOOK_COUNT
-#define LOOK_COUNT 7
+#define LOOK_COUNT 8
 #endif
 extern const Look LOOKS[LOOK_COUNT];
 
@@ -38,6 +40,11 @@ void filter_init(void);
 void filter_set_look(int i);
 /* Call once per frame before filter_rows (builds bloom map, grain offset). */
 void filter_prepare(const uint32_t *src, int stride);
+/* the same in two steps, so the first can be shared between cores: brightness of cell
+ * rows by0..by1-1 (of FILTER_CELLS), then the glow from all of them */
+#define FILTER_CELLS (FH / 8)
+void filter_luma(const uint32_t *src, int stride, int by0, int by1);
+void filter_glow(void);
 /* Thread-safe: may be called in parallel on disjoint row ranges. */
 void filter_rows(const uint32_t *src, int sstride, uint32_t *dst, int dstride, int y0, int y1);
 /* Small colour-only preview of look i (i < 0 = no filter), nearest-neighbour

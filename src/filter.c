@@ -1,4 +1,7 @@
 #include "filter.h"
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #include <math.h>
 #include <string.h>
 
@@ -28,6 +31,10 @@ const Look LOOKS[LOOK_COUNT] = {
     /* umi: mizu's deeper sibling. Same saturated aqua, darker exposure, white point
      * capped below white, edges fall off darker instead of hazing to white */
     {"umi",    "海",         1.20f, {0.92f,0.04f,0.04f, 0.00f,1.02f,0.00f, 0.00f,0.06f,1.02f}, 0.93f,  0.18f, {.00f,.05f,.09f}, {.88f,.95f,.97f}, {-.03f, .02f, .03f}, 200, {0.85f,1.00f,1.0f}, .60f,  4, 1,   0, .15f},
+    /* ao: 2000s PS2-ad blue. Warm lift pulls skin up to its red level so it goes
+     * porcelain-white, everything else is graded azure with navy blacks and a
+     * blue-white glow; edges haze out to white like an old magazine scan. */
+    {"ao",     "青",         1.20f, {0.90f,0.06f,0.04f, 0.02f,0.98f,0.02f, 0.00f,0.06f,1.10f}, 1.18f,  0.36f, {.00f,.03f,.17f}, {.94f,.98f,1.00f}, {-.15f,-.02f, .13f}, 168, {0.76f,0.89f,1.0f}, .95f,  5, 2, 255, .15f, 1.0f},
 };
 #endif
 
@@ -40,16 +47,28 @@ static int8_t base_noise[256 * 256], noise[256 * 256];
 static uint8_t vigbase[FW * FH], vig[FW * FH];
 static uint8_t bloom[BW * BH];
 static uint8_t x0t[FW], wxt[FW];
-static int bt256[3], g_ca, g_vt, g_thr;
+static int bt256[3], g_ca, g_vt, g_thr, g_warm;
+static int twarm[LOOK_COUNT];
 /* every look's colour matrix + tone LUT, for the live thumbnails */
 static int tmat[LOOK_COUNT][9];
 static uint8_t tlut[LOOK_COUNT][3][256];
 static void build_tables(int i, int *m9, uint8_t (*l)[256]);
+static void knots_build(void);
 static int nox, noy;
 static uint32_t rng = 2463534242u;
 
 static uint32_t xs(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
 static inline int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+/* warm lift: the warmer the pixel (r - b), the more g and b are pulled up to r.
+ * Fully on from r - b = 64 (skin); near-neutrals barely move; blues are untouched. */
+static inline void warm_lift(int wk, int r, int *g, int *b) {
+    int d = r - *b;
+    if (d <= 0) return;
+    int t = d >= 64 ? wk : (d * wk) >> 6;
+    *g += ((r - *g) * t) >> 8;
+    *b += ((r - *b) * t) >> 8;
+}
 
 void filter_init(void) {
     for (int i = 0; i < 256 * 256; i++) base_noise[i] = (int8_t)((int)(xs() & 255) - 128);
@@ -66,7 +85,7 @@ void filter_init(void) {
         if (x0 >= BW - 1) { x0 = BW - 2; w = 15; }
         x0t[x] = (uint8_t)x0; wxt[x] = (uint8_t)w;
     }
-    for (int i = 0; i < LOOK_COUNT; i++) build_tables(i, tmat[i], tlut[i]);
+    for (int i = 0; i < LOOK_COUNT; i++) { build_tables(i, tmat[i], tlut[i]); twarm[i] = (int)lroundf(LOOKS[i].warm * 256.f); }
     filter_set_look(0);
 }
 
@@ -96,10 +115,11 @@ void filter_set_look(int i) {
     const Look *L = &LOOKS[i];
     memcpy(mat, tmat[i], sizeof mat);
     memcpy(lut, tlut[i], sizeof lut);
+    knots_build();
     for (int c = 0; c < 3; c++) bt256[c] = (int)lroundf(L->bt[c] * L->bs * 256.f);
     for (int k = 0; k < 256 * 256; k++) noise[k] = (int8_t)(base_noise[k] * L->grain / 128);
     for (int k = 0; k < FW * FH; k++) vig[k] = (uint8_t)(vigbase[k] * L->vs);
-    g_ca = L->ca; g_vt = L->vt; g_thr = L->thr;
+    g_ca = L->ca; g_vt = L->vt; g_thr = L->thr; g_warm = twarm[i];
 }
 
 void filter_thumb(int i, const uint32_t *src, int sstride, int sw, int sh,
@@ -112,6 +132,7 @@ void filter_thumb(int i, const uint32_t *src, int sstride, int sw, int sh,
             uint32_t p = row[(x * sw + sw / 2) / w];
             if (!m) { o[x] = p | 0xFF000000u; continue; }
             int r = p & 255, g = (p >> 8) & 255, b = (p >> 16) & 255;
+            if (twarm[i]) warm_lift(twarm[i], r, &g, &b);
             int R = tlut[i][0][clamp8((m[0] * r + m[1] * g + m[2] * b) >> 8)];
             int G = tlut[i][1][clamp8((m[3] * r + m[4] * g + m[5] * b) >> 8)];
             int B = tlut[i][2][clamp8((m[6] * r + m[7] * g + m[8] * b) >> 8)];
@@ -120,9 +141,29 @@ void filter_thumb(int i, const uint32_t *src, int sstride, int sw, int sh,
     }
 }
 
-void filter_prepare(const uint32_t *src, int stride) {
-    int a[BW * BH], t[BW * BH];
-    for (int by = 0; by < BH; by++)
+/* average brightness of every 8x8 cell, from every other pixel both ways */
+static int cells[BW * BH];
+void filter_luma(const uint32_t *src, int stride, int by0, int by1) {
+    int *out = cells;
+#ifdef __ARM_NEON
+    const uint8x8_t cr = vdup_n_u8(77), cg = vdup_n_u8(150), cb = vdup_n_u8(29);
+    const uint8x8_t even = vreinterpret_u8_u16(vdup_n_u16(0x00FF));
+    for (int by = by0; by < by1; by++) {
+        uint16_t sum[BW] = {0};
+        for (int yy = 0; yy < 8; yy += 2) {
+            const uint8_t *row = (const uint8_t *)(src + (by * 8 + yy) * stride);
+            for (int bx = 0; bx < BW; bx++) {
+                __builtin_prefetch(row + bx * 32 + 256);
+                uint8x8x4_t p = vld4_u8(row + bx * 32);
+                uint8x8_t l = vshrn_n_u16(vmlal_u8(vmlal_u8(vmull_u8(p.val[0], cr), p.val[1], cg), p.val[2], cb), 8);
+                uint32x2_t q = vpaddl_u16(vreinterpret_u16_u8(vand_u8(l, even)));
+                sum[bx] += (uint16_t)(vget_lane_u32(q, 0) + vget_lane_u32(q, 1));
+            }
+        }
+        for (int bx = 0; bx < BW; bx++) out[by * BW + bx] = sum[bx] >> 4;
+    }
+#else
+    for (int by = by0; by < by1; by++)
         for (int bx = 0; bx < BW; bx++) {
             int sum = 0;
             for (int yy = 0; yy < 8; yy += 2) {
@@ -132,9 +173,19 @@ void filter_prepare(const uint32_t *src, int stride) {
                     sum += (77 * (p & 255) + 150 * ((p >> 8) & 255) + 29 * ((p >> 16) & 255)) >> 8;
                 }
             }
-            int l = sum >> 4;
-            a[by * BW + bx] = l > g_thr ? (l - g_thr) * 255 / (255 - g_thr) : 0;
+            out[by * BW + bx] = sum >> 4;
         }
+#endif
+}
+
+void filter_prepare(const uint32_t *src, int stride) {
+    filter_luma(src, stride, 0, BH);
+    filter_glow();
+}
+
+void filter_glow(void) {
+    int a[BW * BH], t[BW * BH];
+    for (int k = 0; k < BW * BH; k++) a[k] = cells[k] > g_thr ? (cells[k] - g_thr) * 255 / (255 - g_thr) : 0;
     for (int pass = 0; pass < 2; pass++) {
         for (int y = 0; y < BH; y++)
             for (int x = 0; x < BW; x++) {
@@ -153,9 +204,112 @@ void filter_prepare(const uint32_t *src, int stride) {
     nox = xs() & 255; noy = xs() & 255;
 }
 
+#ifdef __ARM_NEON
+/* Same picture as the plain version below, 8 pixels at a time. Each row goes through in
+ * three passes over small per-channel lines that stay in the L1 cache: colours, tone +
+ * glow + grain + edges, and interleave. The tone curves are read at 33 points with
+ * straight lines between them, which lands within a level or two of the full table. */
+static uint8_t knots[3][40];
+
+static void knots_build(void) {
+    for (int c = 0; c < 3; c++) {
+        for (int i = 0; i < 32; i++) knots[c][i] = lut[c][i * 8];
+        knots[c][32] = lut[c][255];
+    }
+}
+
+/* tone curve, glow (screen), grain, edge haze for 8 pixels */
+static inline uint8x8_t tone8(uint8x8_t p, uint8x8_t bl, int8x8_t n, uint8x8_t v, uint8x8x4_t lo, uint8x8x4_t hi, int bt, int16x8_t edge) {
+    uint8x8_t i = vshr_n_u8(p, 3), f = vand_u8(p, vdup_n_u8(7));
+    uint8x8_t y = vrshrn_n_u16(vmlal_u8(vmull_u8(vtbl4_u8(lo, i), vsub_u8(vdup_n_u8(8), f)), vtbl4_u8(hi, i), f), 3);
+    uint8x8_t b = vshrn_n_u16(vmulq_n_u16(vmovl_u8(bl), (uint16_t)bt), 8);
+    y = vadd_u8(y, vshrn_n_u16(vmull_u8(vmvn_u8(y), b), 8));
+    int16x8_t s = vaddw_s8(vreinterpretq_s16_u16(vmovl_u8(y)), n);
+    int16x8_t w = vreinterpretq_s16_u16(vmovl_u8(v));
+    return vqmovun_s16(vaddq_s16(s, vshrq_n_s16(vmulq_s16(vsubq_s16(edge, s), w), 8)));
+}
+
+/* One channel of one row. Two groups per round: the steps depend on each other and the CPU
+ * can't reorder NEON work itself, so a second group fills the waits of the first. */
+static void channel_row(const uint8_t *in, uint8_t *out, const uint8_t *k, const uint8_t *bl, int bt, const int8_t *n, const uint8_t *v, int vt) {
+    uint8x8x4_t lo = {{vld1_u8(k), vld1_u8(k + 8), vld1_u8(k + 16), vld1_u8(k + 24)}};
+    uint8x8x4_t hi = {{vld1_u8(k + 1), vld1_u8(k + 9), vld1_u8(k + 17), vld1_u8(k + 25)}};
+    const int16x8_t edge = vdupq_n_s16((int16_t)vt);
+    for (int x = 0; x < FW; x += 16) {
+        uint8x8_t a = tone8(vld1_u8(in + x), vld1_u8(bl + x), vld1_s8(n + x), vld1_u8(v + x), lo, hi, bt, edge);
+        uint8x8_t b = tone8(vld1_u8(in + x + 8), vld1_u8(bl + x + 8), vld1_s8(n + x + 8), vld1_u8(v + x + 8), lo, hi, bt, edge);
+        vst1_u8(out + x, a);
+        vst1_u8(out + x + 8, b);
+    }
+}
+
+static inline uint8x8_t mix3(int16x8_t r, int16x8_t g, int16x8_t b, const int *m) {
+    int32x4_t l = vmull_n_s16(vget_low_s16(r), (int16_t)m[0]), h = vmull_n_s16(vget_high_s16(r), (int16_t)m[0]);
+    l = vmlal_n_s16(l, vget_low_s16(g), (int16_t)m[1]); h = vmlal_n_s16(h, vget_high_s16(g), (int16_t)m[1]);
+    l = vmlal_n_s16(l, vget_low_s16(b), (int16_t)m[2]); h = vmlal_n_s16(h, vget_high_s16(b), (int16_t)m[2]);
+    return vqmovun_s16(vcombine_s16(vshrn_n_s32(l, 8), vshrn_n_s32(h, 8)));
+}
+
+void filter_rows(const uint32_t *src, int sstride, uint32_t *dst, int dstride, int y0, int y1) {
+    static const uint8_t up[8] = {1, 3, 5, 7, 9, 11, 13, 15}, down[8] = {15, 13, 11, 9, 7, 5, 3, 1};
+    const uint8x8_t wu = vld1_u8(up), wd = vld1_u8(down), alpha = vdup_n_u8(255), lim = vdup_n_u8(64);
+    const int ca = g_ca, wk = g_warm;
+    uint8_t ch[3][FW], fin[3][FW], glow[FW], col[BW];
+    int8_t grain[FW + 256];
+    for (int y = y0; y < y1; y++) {
+        const uint32_t *row = src + y * sstride;
+        uint32_t *o = dst + y * dstride;
+
+        /* glow, scaled up from the 80x45 map; pixels 4.. of a cell blend towards the next */
+        int f = 2 * y - 7; if (f < 0) f = 0;
+        int yb = f >> 4, wy = f & 15;
+        if (yb >= BH - 1) { yb = BH - 2; wy = 15; }
+        const uint8_t *r0 = bloom + yb * BW, *r1 = r0 + BW;
+        for (int bx = 0; bx < BW; bx++) col[bx] = (uint8_t)((r0[bx] * (16 - wy) + r1[bx] * wy) >> 4);
+        memset(glow, col[0], 4);
+        for (int k = 0; k < BW - 1; k++)
+            vst1_u8(glow + 4 + k * 8, vshrn_n_u16(vmlal_u8(vmull_u8(vdup_n_u8(col[k]), wd), vdup_n_u8(col[k + 1]), wu), 4));
+        memset(glow + FW - 4, (col[BW - 2] + col[BW - 1] * 15) >> 4, 4);
+
+        /* the 256-wide noise row, repeated along the line from a random start */
+        const int8_t *nrow = noise + ((y + noy) & 255) * 256;
+        memcpy(grain, nrow + nox, 256 - nox);
+        for (int k = 256 - nox; k < FW; k += 256) memcpy(grain + k, nrow, 256);
+
+        /* chroma shift (red from the right, blue from the left), warm lift, colour matrix */
+        for (int x = 0; x < FW; x += 8) {
+            uint32_t tr[8], tb[8];
+            __builtin_prefetch(row + x + 64); /* the frame comes straight from DMA: nothing is cached yet */
+            const uint32_t *pr = row + x + ca, *pb = row + x - ca;
+            if (x + 8 + ca > FW) { for (int k = 0; k < 8; k++) tr[k] = row[x + k + ca < FW ? x + k + ca : FW - 1]; pr = tr; }
+            if (x < ca) { for (int k = 0; k < 8; k++) tb[k] = row[x + k >= ca ? x + k - ca : 0]; pb = tb; }
+            uint8x8_t r8 = vld4_u8((const uint8_t *)pr).val[0], b8 = vld4_u8((const uint8_t *)pb).val[2];
+            uint8x8_t g8 = vld4_u8((const uint8_t *)(row + x)).val[1];
+            int16x8_t r = vreinterpretq_s16_u16(vmovl_u8(r8)), g = vreinterpretq_s16_u16(vmovl_u8(g8)), b = vreinterpretq_s16_u16(vmovl_u8(b8));
+            if (wk) {
+                uint8x8_t d = vmin_u8(vqsub_u8(r8, b8), lim);
+                int16x8_t t = vreinterpretq_s16_u16(vshrq_n_u16(vmulq_n_u16(vmovl_u8(d), (uint16_t)wk), 8));
+                g = vaddq_s16(g, vshrq_n_s16(vmulq_s16(vsubq_s16(r, g), t), 6));
+                b = vaddq_s16(b, vshrq_n_s16(vmulq_s16(vsubq_s16(r, b), t), 6));
+            }
+            vst1_u8(ch[0] + x, mix3(r, g, b, mat));
+            vst1_u8(ch[1] + x, mix3(r, g, b, mat + 3));
+            vst1_u8(ch[2] + x, mix3(r, g, b, mat + 6));
+        }
+        for (int c = 0; c < 3; c++) channel_row(ch[c], fin[c], knots[c], glow, bt256[c], grain, vig + y * FW, g_vt);
+        for (int x = 0; x < FW; x += 8) {
+            __builtin_prefetch(o + x + 64, 1);
+            uint8x8x4_t px = {{vld1_u8(fin[0] + x), vld1_u8(fin[1] + x), vld1_u8(fin[2] + x), alpha}};
+            vst4_u8((uint8_t *)(o + x), px);
+        }
+    }
+}
+#else
+static void knots_build(void) {}
+
 void filter_rows(const uint32_t *src, int sstride, uint32_t *dst, int dstride, int y0, int y1) {
     int colrow[BW];
-    const int ca = g_ca, vt = g_vt;
+    const int ca = g_ca, vt = g_vt, wk = g_warm;
     const int m0 = mat[0], m1 = mat[1], m2 = mat[2], m3 = mat[3], m4 = mat[4], m5 = mat[5], m6 = mat[6], m7 = mat[7], m8 = mat[8];
     const int b0 = bt256[0], b1 = bt256[1], b2 = bt256[2];
     for (int y = y0; y < y1; y++) {
@@ -173,6 +327,7 @@ void filter_rows(const uint32_t *src, int sstride, uint32_t *dst, int dstride, i
             int xr = x + ca; if (xr >= FW) xr = FW - 1;
             int xb = x - ca; if (xb < 0) xb = 0;
             int r = row[xr] & 255, g = (row[x] >> 8) & 255, b = (row[xb] >> 16) & 255;
+            if (wk) warm_lift(wk, r, &g, &b);
             int R = lut[0][clamp8((m0 * r + m1 * g + m2 * b) >> 8)];
             int G = lut[1][clamp8((m3 * r + m4 * g + m5 * b) >> 8)];
             int B = lut[2][clamp8((m6 * r + m7 * g + m8 * b) >> 8)];
@@ -192,3 +347,4 @@ void filter_rows(const uint32_t *src, int sstride, uint32_t *dst, int dstride, i
         }
     }
 }
+#endif

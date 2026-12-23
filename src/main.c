@@ -1,14 +1,17 @@
 /* lily cam: an ethereal 2000s camera for PS Vita. Full-screen viewfinder.
  *
- *   R / X       shutter (saved straight to the Photos app)
- *   L / right   next look          left       previous look
+ *   R / X       shutter, or start / stop recording in video mode
+ *   L           photo / video mode
+ *   right/left  next / previous look
  *   up / down   exposure (EV)      TRIANGLE   gallery
  *   SQUARE      grid               CIRCLE     flip camera
  *   SELECT      hide / show UI     START      exit
  *
  * Touch: tap a thumbnail to pick a look, swipe the picture sideways to change look,
  * touch the picture and drag up/down for exposure, round buttons on the right for
- * gallery / flip / grid / night (night is touch only), round button to shoot.
+ * video / gallery / flip / grid / night (night is touch only), round button to shoot.
+ *
+ * The camera runs at 60 fps when the sensor allows it (30 fps fallback).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,18 +31,23 @@
 #include <vita2d.h>
 #include "filter.h"
 #include "save.h"
-#include "sound.h"
+#include "record.h"
+#include "ui.h"
+#include "gallery.h"
+#include "fast.h"
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+#include <psp2/motion.h>
 
-#define W 960
-#define H 544
 #define FEED_Y 2
 #define FEED_S 1.5f
 
 /* look picker: tile 0 = no filter, tiles 1..LOOK_COUNT = looks */
 #define TILES (LOOK_COUNT + 1)
-#define TILE_W 88
-#define TILE_H 50
-#define TILE_GAP 8
+#define TILE_W 80
+#define TILE_H 45
+#define TILE_GAP 6
 #define ROW_X 40
 #define ROW_Y 452
 #define SHUT_X 884
@@ -49,9 +57,9 @@
 #define SIDE_R 24
 #define EV_PX 40 /* drag distance for 1.0 EV */
 
-enum { CTL_NONE, CTL_SHUTTER, CTL_GALLERY, CTL_FLIP, CTL_GRID, CTL_NIGHT, CTL_TILE };
-static const struct { int id, y; } SIDE[] = {{CTL_GALLERY, 150}, {CTL_FLIP, 212}, {CTL_GRID, 274}, {CTL_NIGHT, 336}};
-#define SIDE_N 4
+enum { CTL_NONE, CTL_SHUTTER, CTL_VIDEO, CTL_GALLERY, CTL_FLIP, CTL_GRID, CTL_NIGHT, CTL_TILE };
+static const struct { int id, y; } SIDE[] = {{CTL_VIDEO, 136}, {CTL_GALLERY, 192}, {CTL_FLIP, 248}, {CTL_GRID, 304}, {CTL_NIGHT, 360}};
+#define SIDE_N 5
 
 /* the camera's exposure steps (sceCameraSetEV takes tenths of a stop) */
 static const int EV_STEPS[] = {-20, -17, -15, -13, -10, -7, -5, -3, 0, 3, 5, 7, 10, 13, 15, 17, 20};
@@ -64,28 +72,32 @@ __attribute__((section(".lilycam_pad_in"), used)) static const char lilycam_pad 
 static uint32_t *work, *outbuf;
 static vita2d_texture *tex[2], *thumbs, *fade_top, *fade_bot;
 static int cur_tex = 0, have_frame = 0;
-static vita2d_pgf *font;
+vita2d_pgf *font;
 
 /* ---------- camera ---------- */
 static SceUID cam_block = -1;
 static void *cam_base;
-static int cam_dev = SCE_CAMERA_DEVICE_BACK, cam_ok = 0, cam_crop = 0;
+static int cam_dev = SCE_CAMERA_DEVICE_BACK, cam_ok = 0, cam_crop = 0, cam_fps = 0;
 static int ev = 0, night = 0;
+static int rot = 0; /* how the Vita is held, see orientation_update() */
 
-static int cam_try(int dev, int res) {
+static int cam_try(int dev, int res, int fps) {
     SceCameraInfo info;
     memset(&info, 0, sizeof info);
     info.size = sizeof info;
     info.priority = SCE_CAMERA_PRIORITY_SHARE;
     info.format = SCE_CAMERA_FORMAT_ABGR;
     info.resolution = res;
-    info.framerate = SCE_CAMERA_FRAMERATE_30_FPS;
+    info.framerate = fps;
     info.sizeIBase = FW * (res == SCE_CAMERA_RESOLUTION_640_480 ? 480 : FH) * 4;
     info.pitch = 0;
     info.pIBase = cam_base;
     if (sceCameraOpen(dev, &info) < 0) return 0;
     if (sceCameraStart(dev) < 0) { sceCameraClose(dev); return 0; }
-    sceCameraSetReverse(dev, dev == SCE_CAMERA_DEVICE_FRONT ? SCE_CAMERA_REVERSE_MIRROR : SCE_CAMERA_REVERSE_OFF);
+    /* both cameras deliver an upright, unmirrored picture like this; the selfie mirror
+     * depends on how the Vita is held, so ev_copy() does it */
+    sceCameraSetReverse(dev, SCE_CAMERA_REVERSE_OFF);
+    cam_fps = fps;
     return 1;
 }
 
@@ -106,13 +118,44 @@ static void ev_build(int v) {
     ev_lut_for = v;
 }
 
-/* copy a camera frame into dst, applying the exposure LUT */
-static void ev_copy(uint32_t *dst, const uint32_t *src, int n) {
-    if (ev == 0) { memcpy(dst, src, n * 4); return; }
-    if (ev_lut_for != ev) ev_build(ev);
-    for (int i = 0; i < n; i++) {
-        uint32_t p = src[i];
-        dst[i] = (p & 0xFF000000u) | (uint32_t)ev_lut[p & 255] | (uint32_t)ev_lut[(p >> 8) & 255] << 8 | (uint32_t)ev_lut[(p >> 16) & 255] << 16;
+/* A mirror swaps the viewer's left and right: that's the columns when the Vita is held
+ * horizontally, but the rows when it's held vertically (columns there = upside down). */
+enum { MIRROR_NONE, MIRROR_COLS, MIRROR_ROWS };
+static int mirror_for(int front, int r) { return !front ? MIRROR_NONE : r & 1 ? MIRROR_ROWS : MIRROR_COLS; }
+
+static inline void ev_row(uint32_t *d) {
+    for (int x = 0; x < FW; x++) {
+        uint32_t p = d[x];
+        d[x] = (p & 0xFF000000u) | (uint32_t)ev_lut[p & 255] | (uint32_t)ev_lut[(p >> 8) & 255] << 8 | (uint32_t)ev_lut[(p >> 16) & 255] << 16;
+    }
+}
+
+/* the front camera's mirror and the exposure, in place. A mirror of rows works on pairs
+ * (y and its opposite), so there y runs over half the picture. */
+static void fix_rows(uint32_t *img, int mirror, int y0, int y1) {
+    for (int y = y0; y < y1; y++) {
+        uint32_t *d = img + y * FW;
+        if (mirror == MIRROR_COLS) {
+            uint32_t *l = d, *r = d + FW;
+#ifdef __ARM_NEON
+            while (l < r) {
+                r -= 4;
+                __builtin_prefetch(l + 64, 1);
+                __builtin_prefetch(r - 64, 1);
+                uint32x4_t p = vrev64q_u32(vld1q_u32(l)), q = vrev64q_u32(vld1q_u32(r));
+                vst1q_u32(l, vcombine_u32(vget_high_u32(q), vget_low_u32(q)));
+                vst1q_u32(r, vcombine_u32(vget_high_u32(p), vget_low_u32(p)));
+                l += 4;
+            }
+#else
+            while (l < --r) { uint32_t p = *l; *l++ = *r; *r = p; }
+#endif
+        } else if (mirror == MIRROR_ROWS) {
+            uint32_t line[FW], *o = img + (FH - 1 - y) * FW;
+            memcpy(line, d, FW * 4); memcpy(d, o, FW * 4); memcpy(o, line, FW * 4);
+            if (ev) ev_row(o);
+        }
+        if (ev) ev_row(d);
     }
 }
 
@@ -121,12 +164,19 @@ static void cam_apply(void) {
     sceCameraSetNightmode(cam_dev, night ? SCE_CAMERA_NIGHTMODE_LESS10 : SCE_CAMERA_NIGHTMODE_OFF);
 }
 
+/* a camera that was just opened first gives the old one's last picture, then black ones: ignored until this time */
+static uint64_t cam_ready;
 static int cam_open(int dev) {
-    /* 640x360 is the sensor's 16:9 mode; fall back to 640x480 cropped to 16:9 */
+    /* 640x360 is the sensor's 16:9 mode; fall back to 640x480 cropped to 16:9.
+     * 60 fps first at either size, 30 fps only if the sensor refuses 60. */
+    static const int fps[2] = {SCE_CAMERA_FRAMERATE_60_FPS, SCE_CAMERA_FRAMERATE_30_FPS};
     int ok = 0;
-    if (cam_try(dev, SCE_CAMERA_RESOLUTION_640_360)) { cam_crop = 0; ok = 1; }
-    else if (cam_try(dev, SCE_CAMERA_RESOLUTION_640_480)) { cam_crop = (480 - FH) / 2; ok = 1; }
+    for (int i = 0; i < 2 && !ok; i++) {
+        if (cam_try(dev, SCE_CAMERA_RESOLUTION_640_360, fps[i])) { cam_crop = 0; ok = 1; }
+        else if (cam_try(dev, SCE_CAMERA_RESOLUTION_640_480, fps[i])) { cam_crop = (480 - FH) / 2; ok = 1; }
+    }
     cam_ok = ok;
+    cam_ready = sceKernelGetProcessTimeWide() + 400000;
     cam_apply();
     return ok;
 }
@@ -137,14 +187,41 @@ static void cam_close(int dev) { sceCameraStop(dev); sceCameraClose(dev); }
 static SceUID sem_go[2], sem_done[2], workers[2];
 static volatile int quit_workers = 0;
 
+/* Rows are shared out in small batches rather than thirds, so a core that is also busy
+ * with the recorder just does fewer of them. */
+static void (*job)(int y0, int y1);
+static int job_n, job_batch, job_next;
+
+static void job_run(void) {
+    for (;;) {
+        int y = __atomic_fetch_add(&job_next, job_batch, __ATOMIC_RELAXED);
+        if (y >= job_n) return;
+        job(y, y + job_batch < job_n ? y + job_batch : job_n);
+    }
+}
+
+/* fn over rows 0..n-1, `batch` at a time. job_start() sets the two workers going and
+ * returns; job_join() helps with what's left and returns when all of it is done. */
+static void job_start(void (*fn)(int, int), int n, int batch) {
+    job = fn; job_n = n; job_batch = batch; job_next = 0;
+    __sync_synchronize();
+    sceKernelSignalSema(sem_go[0], 1);
+    sceKernelSignalSema(sem_go[1], 1);
+}
+static void job_join(void) {
+    job_run();
+    sceKernelWaitSema(sem_done[0], 1, NULL);
+    sceKernelWaitSema(sem_done[1], 1, NULL);
+}
+static void parallel(void (*fn)(int, int), int n, int batch) { job_start(fn, n, batch); job_join(); }
+
 static int worker(SceSize args, void *argp) {
     (void)args;
     int id = *(int *)argp;
-    int y0 = FH * (id + 1) / 3, y1 = FH * (id + 2) / 3;
     for (;;) {
         sceKernelWaitSema(sem_go[id], 1, NULL);
         if (quit_workers) break;
-        filter_rows(work, FW, outbuf, FW, y0, y1);
+        job_run();
         sceKernelSignalSema(sem_done[id], 1);
     }
     return 0;
@@ -170,28 +247,89 @@ static void workers_stop(void) {
     }
 }
 
-static void process_frame(int sel) {
-    if (sel > 0) {
-        filter_prepare(work, FW);
-        sceKernelSignalSema(sem_go[0], 1);
-        sceKernelSignalSema(sem_go[1], 1);
-        filter_rows(work, FW, outbuf, FW, 0, FH / 3);
-        sceKernelWaitSema(sem_done[0], 1, NULL);
-        sceKernelWaitSema(sem_done[1], 1, NULL);
-    } else {
-        memcpy(outbuf, work, FW * FH * 4);
-    }
+/* where each camera frame's time goes while recording, for the log */
+enum { PF_READ, PF_FIX, PF_GLOW, PF_FILTER, PF_WAIT, PF_SHOW, PF_THUMBS, PF_DRAW, PF_SWAP, PF_COUNT };
+static uint32_t pf_us[PF_COUNT], pf_n;
+static uint64_t pf_t;
+static void pf_mark(int i) { uint64_t t = sceKernelGetProcessTimeWide(); pf_us[i] += (uint32_t)(t - pf_t); pf_t = t; }
 
+static int frame_mirror;
+static const uint32_t *shown; /* the finished picture on screen: what a photo saves */
+static void job_fix(int y0, int y1) { fix_rows(work, frame_mirror, y0, y1); }
+static void job_luma(int y0, int y1) { filter_luma(work, FW, y0, y1); }
+static void job_filter(int y0, int y1) { filter_rows(work, FW, outbuf, FW, y0, y1); }
+
+/* One camera frame goes through in two halves. frame_begin() reads it and leaves the two
+ * workers filtering while the main thread draws the interface; frame_finish(), at the top
+ * of the next round, helps with the rest, hands it to the recorder and puts it on screen. */
+enum { NO_FRAME, FRAME_RAW, FRAME_FILTERED };
+static int pending = NO_FRAME;
+static int frame_rot, shown_rot; /* how the Vita was held for the frame in work / on screen */
+
+static void frame_begin(const uint32_t *cam, int mirror, int sel) {
+    pf_n++;
+    pf_t = sceKernelGetProcessTimeWide();
+    fast_copy(work, cam, FW * FH * 4);
+    pf_mark(PF_READ);
+    if (ev && ev_lut_for != ev) ev_build(ev);
+    frame_mirror = mirror;
+    frame_rot = rot;
+    if (mirror != MIRROR_NONE || ev) parallel(job_fix, mirror == MIRROR_ROWS ? FH / 2 : FH, 20);
+    pf_mark(PF_FIX);
+    pending = sel > 0 ? FRAME_FILTERED : FRAME_RAW;
+    if (sel > 0) {
+        parallel(job_luma, FILTER_CELLS, 5);
+        filter_glow();
+        job_start(job_filter, FH, 10);
+    }
+    pf_mark(PF_GLOW);
+}
+
+static void frame_finish(void) {
+    static int tile = 0;
+    if (pending == NO_FRAME) return;
+    const uint32_t *raw = work;
+    if (pending == FRAME_FILTERED) job_join();
+    else {
+        uint32_t *t = work; work = outbuf; outbuf = t; /* no look: the frame as it is */
+        raw = outbuf;
+    }
+    pending = NO_FRAME;
+    pf_mark(PF_FILTER);
+    shown = outbuf;
+    shown_rot = frame_rot;
+    outbuf = rec_frame(outbuf, frame_rot); /* swaps buffers while recording; never waits */
+
+    vita2d_wait_rendering_done(); /* nothing below may change under the GPU's hands */
+    pf_mark(PF_WAIT);
     cur_tex ^= 1;
     uint32_t *d = vita2d_texture_get_datap(tex[cur_tex]);
     int st = vita2d_texture_get_stride(tex[cur_tex]) / 4;
-    for (int y = 0; y < FH; y++) memcpy(d + y * st, outbuf + y * FW, FW * 4);
+    if (st == FW) fast_copy(d, shown, FW * FH * 4);
+    else for (int y = 0; y < FH; y++) memcpy(d + y * st, shown + y * FW, FW * 4);
+    pf_mark(PF_SHOW);
 
-    /* live colour-only previews for the picker */
-    uint32_t *t = vita2d_texture_get_datap(thumbs);
-    int ts = vita2d_texture_get_stride(thumbs) / 4;
-    for (int i = 0; i < TILES; i++) filter_thumb(i - 1, work, FW, FW, FH, t + i * TILE_H * ts, ts, TILE_W, TILE_H);
+    /* live colour-only previews for the picker: one per frame, taking turns, and only
+     * every fourth frame while recording */
+    if (!have_frame || !rec_active() || !(pf_n & 3)) {
+        uint32_t *t = vita2d_texture_get_datap(thumbs);
+        int ts = vita2d_texture_get_stride(thumbs) / 4;
+        for (int i = have_frame ? tile : 0, n = have_frame ? 1 : TILES; n > 0; n--, i++)
+            filter_thumb(i - 1, raw, FW, FW, FH, t + i * TILE_H * ts, ts, TILE_W, TILE_H);
+        tile = (tile + 1) % TILES;
+    }
+    pf_mark(PF_THUMBS);
     have_frame = 1;
+}
+
+static int stop_recording(void) {
+    frame_finish(); /* a frame may still be with the workers */
+    int ok = rec_stop();
+    if (pf_n) lily_log("cam: per frame: read %u us, mirror %u, glow %u, interface %u, wait for screen %u, rest of filter %u, wait for gpu %u, show %u, thumbs %u (%u frames)",
+                       (unsigned)(pf_us[PF_READ] / pf_n), (unsigned)(pf_us[PF_FIX] / pf_n), (unsigned)(pf_us[PF_GLOW] / pf_n),
+                       (unsigned)(pf_us[PF_DRAW] / pf_n), (unsigned)(pf_us[PF_SWAP] / pf_n), (unsigned)(pf_us[PF_FILTER] / pf_n),
+                       (unsigned)(pf_us[PF_WAIT] / pf_n), (unsigned)(pf_us[PF_SHOW] / pf_n), (unsigned)(pf_us[PF_THUMBS] / pf_n), (unsigned)pf_n);
+    return ok;
 }
 
 /* ---------- drawing helpers ---------- */
@@ -199,7 +337,7 @@ static int latin_group(unsigned int c) { return c < 0x0250; }
 
 /* white text with a soft dark halo so it reads over any photo
  * (8 offset dark copies + a drop shadow, since text can't be blurred) */
-static void txt(float x, float y, float sc, int a, const char *s, int align) {
+void txt(float x, float y, float sc, int a, const char *s, int align) {
     if (align) {
         int w = vita2d_pgf_text_width(font, sc, s);
         x -= align == 1 ? w / 2 : w;  /* 1 = centre, 2 = right */
@@ -207,12 +345,15 @@ static void txt(float x, float y, float sc, int a, const char *s, int align) {
     float r = sc >= 1.f ? 2.f : 1.5f;
     unsigned int halo = RGBA8(26, 18, 60, a * 38 / 100);
     static const int off[8][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {1, 1}, {-1, 1}, {1, -1}};
-    for (int k = 0; k < 8; k++) vita2d_pgf_draw_text(font, (int)(x + off[k][0] * r), (int)(y + off[k][1] * r), halo, sc, s);
+    /* while recording, only the four diagonal copies (a bit stronger): text is most of the interface's cost */
+    int first = rec_active() ? 4 : 0;
+    if (first) halo = RGBA8(26, 18, 60, a * 60 / 100);
+    for (int k = first; k < 8; k++) vita2d_pgf_draw_text(font, (int)(x + off[k][0] * r), (int)(y + off[k][1] * r), halo, sc, s);
     vita2d_pgf_draw_text(font, (int)(x + 1.5f), (int)(y + 2.5f), RGBA8(18, 12, 44, a * 55 / 100), sc, s);
     vita2d_pgf_draw_text(font, (int)x, (int)y, RGBA8(255, 255, 255, a), sc, s);
 }
 
-static void ring(float cx, float cy, float r, float thick, unsigned int c) {
+void ring(float cx, float cy, float r, float thick, unsigned int c) {
     for (float rr = r; rr > r - thick; rr -= 1.f) {
         float px = cx + rr, py = cy;
         for (int i = 1; i <= 48; i++) {
@@ -232,7 +373,7 @@ static void arc(float cx, float cy, float r, float a0, float a1, unsigned int c)
     }
 }
 
-static void outline(float x, float y, float w, float h, float t, unsigned int c) {
+void outline(float x, float y, float w, float h, float t, unsigned int c) {
     vita2d_draw_rectangle(x - t, y - t, w + 2 * t, t, c);
     vita2d_draw_rectangle(x - t, y + h, w + 2 * t, t, c);
     vita2d_draw_rectangle(x - t, y, t, h, c);
@@ -288,6 +429,11 @@ static void icon(int id, float x, float y, int on) {
         }
     } else if (id == CTL_NIGHT) {
         crescent(x, y, 10, 5, -4, 9, ink);
+    } else if (id == CTL_VIDEO) {
+        outline(x - 11, y - 6, 14, 12, 2, ink);                     /* body */
+        for (int k = 0; k <= 5; k++) vita2d_draw_line(x + 5, y - k * .4f, x + 11, y - k, ink); /* lens */
+        for (int k = 0; k <= 5; k++) vita2d_draw_line(x + 5, y + k * .4f, x + 11, y + k, ink);
+        vita2d_draw_rectangle(x + 10, y - 6, 2, 12, ink);
     }
 }
 
@@ -316,74 +462,81 @@ static vita2d_texture *make_fade(int h, int a0) {
     return t;
 }
 
-/* ---------- in-app gallery ---------- */
-#define GAL_MAX 2000
-static char *gal_paths[GAL_MAX];
-static int gal_n = 0, gal_i = 0;
-static vita2d_texture *gal_tex = NULL;
+/* ---------- orientation ----------
+ * The accelerometer says which edge of the Vita points down. rot = clockwise quarter
+ * turns to apply to the landscape picture so it comes out upright:
+ * 0 landscape, 1 right edge down (vertical), 2 upside down, 3 left edge down (vertical).
+ * It only changes once a new pose has held for a moment, and is kept while the Vita
+ * lies flat (pointing at a table or the sky says nothing about up). */
 
-static void gallery_free(void) {
-    for (int i = 0; i < gal_n; i++) free(gal_paths[i]);
-    gal_n = 0;
-    if (gal_tex) { vita2d_wait_rendering_done(); vita2d_free_texture(gal_tex); gal_tex = NULL; }
+static void orientation_update(void) {
+    static int cand = 0, hold = 0;
+    SceMotionSensorState ms;
+    if (sceMotionGetSensorState(&ms, 1) < 0) return;
+    float ax = ms.accelerometer.x, ay = ms.accelerometer.y;
+    if (ax * ax + ay * ay < .35f) { hold = 0; return; } /* flat */
+    int c;
+    /* the vector points at the ground (x right, y up). Checked on device: with the signs
+     * the other way round, back camera clips shot horizontally were saved upside down */
+    if (fabsf(ax) > fabsf(ay) * 1.4f) c = ax > 0 ? 1 : 3;
+    else if (fabsf(ay) > fabsf(ax) * 1.4f) c = ay > 0 ? 2 : 0;
+    else { hold = 0; return; } /* diagonal: wait */
+    if (c == rot) { hold = 0; return; }
+    if (c != cand) { cand = c; hold = 0; }
+    if (++hold >= 12) { rot = c; hold = 0; }
 }
 
-static void gallery_load_current(void) {
-    if (gal_tex) { vita2d_wait_rendering_done(); vita2d_free_texture(gal_tex); gal_tex = NULL; }
-    if (gal_n) gal_tex = vita2d_load_JPEG_file(gal_paths[gal_i]);
-}
-
-static void gallery_open(void) {
-    gallery_free();
-    SceUID fd = sceIoOpen(SAVE_LIST, SCE_O_RDONLY, 0);
-    if (fd >= 0) {
-        int size = (int)sceIoLseek(fd, 0, SCE_SEEK_END);
-        sceIoLseek(fd, 0, SCE_SEEK_SET);
-        char *buf = size > 0 ? malloc(size + 1) : NULL;
-        if (buf && sceIoRead(fd, buf, size) == size) {
-            buf[size] = 0;
-            /* newest first, skip photos that were deleted */
-            char *lines[GAL_MAX]; int n = 0;
-            for (char *p = strtok(buf, "\r\n"); p && n < GAL_MAX; p = strtok(NULL, "\r\n")) lines[n++] = p;
-            for (int i = n - 1; i >= 0 && gal_n < GAL_MAX; i--) {
-                SceIoStat s;
-                if (sceIoGetstat(lines[i], &s) >= 0) gal_paths[gal_n++] = strdup(lines[i]);
-            }
-        }
-        free(buf);
-        sceIoClose(fd);
+/* a small arrow on the edge that will be the top of the photo (vertical / upside down only) */
+static void draw_up_arrow(void) {
+    if (!rot) return;
+    float fw = FW * FEED_S, fh = FH * FEED_S, cx = fw / 2, cy = FEED_Y + fh / 2;
+    float x, y, dx, dy; /* tip and direction */
+    if (rot == 1)      { x = 18;      y = cy;     dx = -1; dy = 0; }
+    else if (rot == 3) { x = fw - 90; y = cy;     dx = 1;  dy = 0; }
+    else               { x = cx;      y = fh - 6; dx = 0;  dy = 1; }
+    unsigned int c = RGBA8(255, 255, 255, 220);
+    for (int i = 0; i < 14; i++) { /* filled triangle pointing (dx, dy) */
+        float w = i * .8f, bx = x - dx * i, by = y - dy * i;
+        vita2d_draw_line(bx - dy * w, by - dx * w, bx + dy * w, by + dx * w, c);
     }
-    gal_i = 0;
-    gallery_load_current();
+    vita2d_draw_line(x - dx * 13, y - dy * 13, x - dx * 30, y - dy * 30, c);
+    vita2d_draw_line(x - dx * 13 + dy, y - dy * 13 + dx, x - dx * 30 + dy, y - dy * 30 + dx, c);
 }
 
-static void gallery_step(int d) {
-    if (gal_n < 2) return;
-    gal_i = (gal_i + d + gal_n) % gal_n;
-    gallery_load_current();
+/* ---------- remembered settings ----------
+ * look, grid and night mode, kept in a small text file. Looks go by name, so adding or
+ * reordering looks later doesn't change which one comes back. */
+#define SETTINGS "ux0:data/lilycam/settings.txt"
+
+static void settings_load(int *sel, int *grid) {
+    char b[256], look[32] = "";
+    SceUID fd = sceIoOpen(SETTINGS, SCE_O_RDONLY, 0);
+    if (fd < 0) return; /* first start */
+    int n = sceIoRead(fd, b, sizeof b - 1), v;
+    sceIoClose(fd);
+    b[n > 0 ? n : 0] = 0;
+    char *p;
+    if ((p = strstr(b, "look=")) && sscanf(p, "look=%31s", look) == 1) {
+        if (!strcmp(look, "none")) *sel = 0;
+        for (int i = 0; i < LOOK_COUNT; i++) if (!strcmp(look, LOOKS[i].name)) *sel = i + 1;
+    }
+    if ((p = strstr(b, "grid=")) && sscanf(p, "grid=%d", &v) == 1 && v >= 0 && v < 3) *grid = v;
+    if ((p = strstr(b, "night=")) && sscanf(p, "night=%d", &v) == 1) night = v != 0;
 }
 
-static void draw_gallery(void) {
-    if (gal_tex) {
-        float tw = vita2d_texture_get_width(gal_tex), th = vita2d_texture_get_height(gal_tex);
-        float s = fminf(W / tw, H / th);
-        vita2d_draw_texture_scale(gal_tex, (W - tw * s) / 2, (H - th * s) / 2, s, s);
-    }
-    vita2d_draw_texture_scale(fade_top, 0, 0, W / 8.f, 1.f);
-    vita2d_draw_texture_scale(fade_bot, 0, H - vita2d_texture_get_height(fade_bot), W / 8.f, 1.f);
-    char buf[300];
-    txt(26, 30, .62f, 215, "lily cam  ·  りりい・かめら", 0);
-    if (gal_n) {
-        snprintf(buf, sizeof buf, "gallery  %d / %d", gal_i + 1, gal_n);
-        txt(26, 68, 1.2f, 255, buf, 0);
-        const char *name = strrchr(gal_paths[gal_i], '/');
-        txt(934, 48, .66f, 215, name ? name + 1 : gal_paths[gal_i], 2);
-        if (!gal_tex) txt(W / 2, H / 2, .9f, 230, "can't open this photo", 1);
-    } else {
-        txt(26, 68, 1.2f, 255, "gallery", 0);
-        txt(W / 2, H / 2, .95f, 235, "no photos yet  ·  まだ写真がありません", 1);
-    }
-    txt(W / 2, 524, .7f, 230, "←  →  browse        △  ○  back to camera", 1);
+/* call every frame: saves about a second after the last change, so flicking through
+ * looks doesn't hammer the card and closing the app from the home screen loses nothing */
+static void settings_tick(int sel, int grid, int now) {
+    static int saved = -1, last = -1, wait = 0;
+    int cur = sel * 8 + grid * 2 + night;
+    if (saved < 0) saved = last = cur;
+    if (cur != last) { last = cur; wait = 60; }
+    if (cur == saved || (!now && wait-- > 0)) return;
+    char b[96];
+    int n = snprintf(b, sizeof b, "look=%s\ngrid=%d\nnight=%d\n", sel ? LOOKS[sel - 1].name : "none", grid, night);
+    SceUID fd = sceIoOpen(SETTINGS, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+    if (fd >= 0) { sceIoWrite(fd, b, n); sceIoClose(fd); }
+    saved = cur; /* even if it failed: don't retry every frame */
 }
 
 /* ---------- main ---------- */
@@ -393,6 +546,7 @@ int main(void) {
     scePowerSetGpuClockFrequency(222);
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_DIGITAL);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
+    sceMotionStartSampling();
 
     vita2d_init();
     vita2d_set_clear_color(RGBA8(0, 0, 0, 255));
@@ -422,16 +576,19 @@ int main(void) {
 
     filter_init();
     save_init();
-    sound_init();
+    if (cam_block >= 0) fast_init(cam_base, work, FW * FH * 4);
+    rec_init();
     workers_start();
 
-    int sel = 1, grid = 0, ui = 1, shots = 0, gallery = 0;
+    int sel = 1, grid = 0, ui = 1, shots = 0, gallery = 0, video = 0, clips = 0, blink = 0;
     int want_shot = 0, retry = 0, inactive = 0, toast = 0, press_anim = 0, ring_t = 0;
     float flash = 0.f, ring_x = W / 2, ring_y = 220, lift[TILES];
     for (int i = 0; i < TILES; i++) lift[i] = 0;
     const char *toast_msg = "";
-    uint64_t last_frame = (uint64_t)-1;
-    filter_set_look(sel - 1);
+    uint64_t last_frame = (uint64_t)-1, fps_t = 0;
+    int fps_n = 0, fps = 0; /* camera frames shown in the last second */
+    settings_load(&sel, &grid);
+    if (sel > 0) filter_set_look(sel - 1);
     cam_open(cam_dev);
 
     SceCtrlData pad, old;
@@ -440,6 +597,7 @@ int main(void) {
     SceDateTime now;
 
     for (;;) {
+        frame_finish(); /* before anything below can change the look, the camera or the clip */
         sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
         sceCtrlPeekBufferPositive(0, &pad, 1);
         unsigned int pressed = pad.buttons & ~old.buttons;
@@ -447,10 +605,24 @@ int main(void) {
         if (pressed & SCE_CTRL_START) break;
         sceRtcGetCurrentClockLocalTime(&now);
 
+        orientation_update();
+
         /* ---- touch: track one finger, act on release (or while dragging exposure) ---- */
         SceTouchData td;
         int tap = 0, swipe = 0, tap_ctl = CTL_NONE, tap_tile = -1, tx = 0, ty = 0;
         if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &td, 1) < 0) td.reportNum = 0;
+
+        /* ---- gallery: it handles its own buttons and touch ---- */
+        if (gallery) {
+            if (!gallery_update(pressed, &td)) { gallery = 0; gallery_close(); memset(&drag, 0, sizeof drag); }
+            vita2d_start_drawing();
+            vita2d_clear_screen();
+            if (gallery) gallery_draw();
+            vita2d_end_drawing();
+            vita2d_swap_buffers();
+            continue;
+        }
+
         if (td.reportNum > 0) {
             int x = td.report[0].x / 2, y = td.report[0].y / 2;
             if (!drag.on) {
@@ -487,23 +659,9 @@ int main(void) {
             }
         }
 
-        /* ---- gallery mode ---- */
-        if (gallery) {
-            if (pressed & (SCE_CTRL_RIGHT | SCE_CTRL_RTRIGGER)) gallery_step(1);
-            if (pressed & (SCE_CTRL_LEFT | SCE_CTRL_LTRIGGER)) gallery_step(-1);
-            if (swipe) gallery_step(swipe);
-            if (pressed & (SCE_CTRL_TRIANGLE | SCE_CTRL_CIRCLE)) { gallery = 0; gallery_free(); }
-            vita2d_start_drawing();
-            vita2d_clear_screen();
-            if (gallery) draw_gallery();
-            vita2d_end_drawing();
-            vita2d_swap_buffers();
-            continue;
-        }
-
         /* ---- camera controls ---- */
         int look_before = sel;
-        if (pressed & (SCE_CTRL_LTRIGGER | SCE_CTRL_RIGHT)) sel = (sel + 1) % TILES;
+        if (pressed & SCE_CTRL_RIGHT) sel = (sel + 1) % TILES;
         if (pressed & SCE_CTRL_LEFT) sel = (sel + TILES - 1) % TILES;
         if (swipe) sel = (sel + swipe + TILES) % TILES;
         if (tap_ctl == CTL_TILE) sel = tap_tile;
@@ -517,12 +675,16 @@ int main(void) {
         if ((pressed & SCE_CTRL_SQUARE) || tap_ctl == CTL_GRID) grid = (grid + 1) % 3;
         if (tap_ctl == CTL_NIGHT) { night = !night; cam_apply(); }
         if ((pressed & SCE_CTRL_SELECT)) ui = !ui;
+        if (((pressed & SCE_CTRL_LTRIGGER) || tap_ctl == CTL_VIDEO) && !rec_active()) video = !video;
         if ((pressed & (SCE_CTRL_RTRIGGER | SCE_CTRL_CROSS)) || tap_ctl == CTL_SHUTTER) want_shot = 1;
         if (tap) {
             if (!ui) ui = 1;
             else { ring_x = tx; ring_y = ty; ring_t = 150; }
         }
-        if ((pressed & SCE_CTRL_TRIANGLE) || tap_ctl == CTL_GALLERY) { gallery = 1; gallery_open(); continue; }
+        if ((pressed & SCE_CTRL_TRIANGLE) || tap_ctl == CTL_GALLERY) {
+            if (rec_active()) { stop_recording(); clips++; }
+            gallery = 1; save_wait_files(); gallery_open(); continue;
+        }
         if ((pressed & SCE_CTRL_CIRCLE) || tap_ctl == CTL_FLIP) {
             if (cam_ok) cam_close(cam_dev);
             cam_dev = cam_dev == SCE_CAMERA_DEVICE_BACK ? SCE_CAMERA_DEVICE_FRONT : SCE_CAMERA_DEVICE_BACK;
@@ -530,7 +692,9 @@ int main(void) {
             last_frame = (uint64_t)-1;
         }
         if (sel != look_before && sel > 0) filter_set_look(sel - 1);
+        settings_tick(sel, grid, 0);
 
+        int new_frame = 0;
         /* ---- camera: grab a new frame if one is ready, recover after suspend ---- */
         if (!cam_ok) {
             if (++retry > 120) { retry = 0; cam_open(cam_dev); }
@@ -540,11 +704,13 @@ int main(void) {
             memset(&rd, 0, sizeof rd);
             rd.size = sizeof rd;
             rd.mode = 1; /* don't block: keep the UI at 60 fps */
-            if (sceCameraRead(cam_dev, &rd) >= 0 && (rd.frame != last_frame || rd.frame == 0)) {
+            if (sceCameraRead(cam_dev, &rd) >= 0 && (rd.frame != last_frame || rd.frame == 0) && sceKernelGetProcessTimeWide() >= cam_ready) {
                 last_frame = rd.frame;
-                ev_copy(work, (const uint32_t *)((uint8_t *)cam_base + cam_crop * FW * 4), FW * FH);
-                vita2d_wait_rendering_done();
-                process_frame(sel);
+                frame_begin((const uint32_t *)((uint8_t *)cam_base + cam_crop * FW * 4), mirror_for(cam_dev == SCE_CAMERA_DEVICE_FRONT, rot), sel);
+                new_frame = 1;
+                fps_n++;
+                uint64_t t = sceKernelGetProcessTimeWide();
+                if (t - fps_t >= 1000000) { fps = (int)((fps_n * 1000000ull + (t - fps_t) / 2) / (t - fps_t)); fps_n = 0; fps_t = t; }
             }
         } else if (++inactive > 60) {
             inactive = 0;
@@ -552,19 +718,51 @@ int main(void) {
             cam_open(cam_dev);
         }
 
+        /* video mode: the shutter starts / stops recording */
+        static char err_msg[96];
+        if (want_shot && video) {
+            want_shot = 0;
+            press_anim = 8;
+            if (rec_active()) {
+                int ok = stop_recording();
+                if (ok) clips++;
+                snprintf(err_msg, sizeof err_msg, "couldn't save video  ·  error %08X", (unsigned)rec_last_error);
+                toast_msg = ok ? "video saved  ·  ux0:data/lilycam/videos" : err_msg;
+                toast = 120;
+            } else if (!rec_start(cam_fps, rot)) {
+                snprintf(err_msg, sizeof err_msg, "can't record  ·  error %08X", (unsigned)rec_last_error);
+                toast_msg = err_msg;
+                toast = 120;
+            } else {
+                memset(pf_us, 0, sizeof pf_us);
+                pf_n = 0;
+                if (rec_mic_muted()) {
+                    toast_msg = "microphone is muted  ·  hold PS to unmute it";
+                    toast = 240;
+                }
+            }
+        }
+        if (rec_full()) {
+            if (stop_recording()) clips++;
+            toast_msg = "max length reached  ·  video saved";
+            toast = 120;
+        }
+
         if (want_shot && have_frame) {
             want_shot = 0;
-            sound_shutter();
-            int r = save_photo(outbuf, FW);
-            if (r != SAVE_FAILED) shots++;
-            static char err_msg[96];
-            snprintf(err_msg, sizeof err_msg, "kept in app gallery only  ·  photos error %08X", (unsigned)save_last_error);
-            toast_msg = r == SAVE_GALLERY ? "saved to photos  ·  保存しました"
-                      : r == SAVE_FILE    ? err_msg
-                                          : "couldn't save  ·  保存できません";
-            flash = .9f;
-            toast = 90;
+            frame_finish(); /* the workers may be filtering into the picture on screen */
+            if (save_photo(shown, shown_rot)) flash = .9f;
+            else { toast_msg = "still saving the last ones"; toast = 60; }
             press_anim = 8;
+        }
+        int photo_err = 0, photo = save_result(&photo_err);
+        if (photo >= 0) {
+            if (photo != SAVE_FAILED) shots++;
+            snprintf(err_msg, sizeof err_msg, "kept in app gallery only  ·  photos error %08X", (unsigned)photo_err);
+            toast_msg = photo == SAVE_GALLERY ? "saved to photos  ·  保存しました"
+                      : photo == SAVE_FILE    ? err_msg
+                                              : "couldn't save  ·  保存できません";
+            toast = 90;
         }
 
         /* ---- draw ---- */
@@ -593,7 +791,7 @@ int main(void) {
             vita2d_draw_texture_scale(fade_bot, 0, H - 134, W / 8.f, 1.f);
 
             /* top-left: current look */
-            txt(26, 30, .62f, 215, "lily cam  ·  りりい・かめら", 0);
+            txt(26, 30, .62f, 215, "lily cam " LILY_VERSION "  ·  りりい・かめら", 0);
             if (sel > 0) {
                 const Look *L = &LOOKS[sel - 1];
                 txt(26, 68, 1.45f, 255, L->name, 0);
@@ -612,16 +810,19 @@ int main(void) {
             vita2d_draw_rectangle(907, 33, 24.f * (batt < 0 ? 100 : batt) / 100, 8, bw);
             char evs[16];
             ev_text(evs, sizeof evs, ev);
-            snprintf(buf, sizeof buf, "%s%s%s%s  ·  %d saved",
-                     cam_dev == SCE_CAMERA_DEVICE_FRONT ? "front" : "back",
+            char saved[40];
+            if (clips) snprintf(saved, sizeof saved, "%d saved  ·  %d %s", shots, clips, clips == 1 ? "video" : "videos");
+            else snprintf(saved, sizeof saved, "%d saved", shots);
+            snprintf(buf, sizeof buf, "%s  ·  %dfps%s%s%s  ·  %s",
+                     cam_dev == SCE_CAMERA_DEVICE_FRONT ? "front" : "back", fps,
                      ev ? "  ·  EV " : "", ev ? evs : "",
-                     night ? "  ·  night" : "", shots);
+                     night ? "  ·  night" : "", saved);
             txt(934, 72, .66f, 225, buf, 2);
 
             /* side buttons: gallery, flip, grid, night */
             for (int i = 0; i < SIDE_N; i++) {
                 int id = SIDE[i].id, y = SIDE[i].y;
-                int on = (id == CTL_GRID && grid) || (id == CTL_NIGHT && night);
+                int on = (id == CTL_GRID && grid) || (id == CTL_NIGHT && night) || (id == CTL_VIDEO && video);
                 vita2d_draw_fill_circle(SIDE_X, y, SIDE_R, on ? RGBA8(255, 255, 255, 235) : RGBA8(30, 22, 70, 120));
                 ring(SIDE_X, y, SIDE_R, 1.5f, on ? RGBA8(255, 255, 255, 255) : RGBA8(255, 255, 255, 200));
                 icon(id, SIDE_X, y, on);
@@ -641,10 +842,29 @@ int main(void) {
 
             /* shutter */
             ring(SHUT_X, SHUT_Y, SHUT_R, 3, RGBA8(255, 255, 255, 240));
-            vita2d_draw_fill_circle(SHUT_X, SHUT_Y, (SHUT_R - 7) * (press_anim > 0 ? .9f : 1.f), RGBA8(255, 255, 255, 215));
-            txt(SHUT_X, SHUT_Y + SHUT_R + 26, .62f, 210, "R · ×", 1);
+            float k = press_anim > 0 ? .9f : 1.f;
+            if (!video) {
+                vita2d_draw_fill_circle(SHUT_X, SHUT_Y, (SHUT_R - 7) * k, RGBA8(255, 255, 255, 215));
+            } else if (!rec_active()) {
+                vita2d_draw_fill_circle(SHUT_X, SHUT_Y, (SHUT_R - 7) * k, RGBA8(255, 70, 100, 235));
+            } else { /* stop square */
+                float q = 12 * k;
+                vita2d_draw_rectangle(SHUT_X - q, SHUT_Y - q, 2 * q, 2 * q, RGBA8(255, 70, 100, 235));
+            }
+            txt(SHUT_X, SHUT_Y + SHUT_R + 26, .62f, 210, video ? "rec · R · ×" : "R · ×", 1);
         }
         if (press_anim > 0) press_anim--;
+        if (ui && !rec_active()) draw_up_arrow();
+
+        /* recording: blinking dot + timer, top centre */
+        if (rec_active()) {
+            unsigned int secs = (unsigned int)(rec_elapsed_us() / 1000000u);
+            blink = (blink + 1) % 60;
+            if (blink < 40) vita2d_draw_fill_circle(W / 2 - 62, 40, 7, RGBA8(255, 70, 100, 255));
+            snprintf(buf, sizeof buf, "REC  %02u:%02u", secs / 60, secs % 60);
+            txt(W / 2 - 46, 48, .95f, 255, buf, 0);
+            if (!rec_has_audio() || rec_mic_muted()) txt(W / 2, 74, .6f, 210, rec_mic_muted() ? "mic muted" : "no mic", 1);
+        }
 
         /* exposure ring + slider */
         if (ring_t > 0) {
@@ -671,13 +891,19 @@ int main(void) {
         if (flash > 0) flash = fmaxf(0.f, flash - .06f);
 
         vita2d_end_drawing();
+        if (new_frame) pf_mark(PF_DRAW);
         vita2d_swap_buffers();
+        if (new_frame) pf_mark(PF_SWAP);
     }
 
+    if (pending == FRAME_FILTERED) job_join();
+    settings_tick(sel, grid, 1);
+    rec_quit(); /* finishes a recording still running */
     if (cam_ok) cam_close(cam_dev);
     workers_stop();
-    sound_quit();
-    gallery_free();
+    save_quit(); /* photos still being saved */
+    gallery_close();
+    sceMotionStopSampling();
     vita2d_wait_rendering_done();
     vita2d_free_pgf(font);
     for (int i = 0; i < 2; i++) vita2d_free_texture(tex[i]);
